@@ -20,6 +20,9 @@ jobs:
         python-version: ["3.11", "3.12", "3.13", "3.14"]
     steps:
       - uses: actions/checkout@v4
+        with:
+          # 주민번호 가드가 PR 의 모든 커밋 메시지를 본다 — 얕은 체크아웃이면 HEAD 하나만 본다.
+          fetch-depth: 0
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
@@ -36,7 +39,7 @@ jobs:
           python train/validate_sources.py
           python train/validate_models.py
       - name: No committed checksum-valid resident number
-        run: python tools/no_committed_pii.py
+        run: python tools/no_committed_pii.py --full-history
       # §8.1-15b — §1 이 "유일한 이유이자 가장 중요한 성질" 이라 선언한 것의 증명.
       # 패킷 캡처는 CI 에서 특권이 필요하므로 소켓 계층을 봉인해 더 강하게 보인다:
       # "이번 실행에서 안 나갔다" 가 아니라 "나가려 하면 실패한다".

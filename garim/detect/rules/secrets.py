@@ -4,14 +4,16 @@ from __future__ import annotations
 
 import math
 import re
+import unicodedata
 from collections import Counter
+from collections.abc import Callable
 
 from garim.models import Finding
+from garim.normalize.chain import WIDE_GAP
 
 _PREFIX_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"sk-(?:proj|svcacct|admin)-[A-Za-z0-9_-]{20,}"), "openai_key"),
     (re.compile(r"sk-ant-[A-Za-z0-9_-]{20,}"), "anthropic_key"),
-    (re.compile(r"(?:AKIA|ASIA)[A-Z0-9]{16}"), "aws_access_key"),
     # ghp_ · gho_ · ghu_ · ghs_ · ghr_ — 개인 · OAuth · 앱 토큰이 같은 모양이다.
     (re.compile(r"(?:gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{40,})"), "github_token"),
     (re.compile(r"(?:sk|rk)_live_[A-Za-z0-9]{20,}"), "stripe_live_key"),
@@ -65,6 +67,186 @@ _PUBLIC_DATA_KEY = re.compile(r"(?i)serviceKey\s*=\s*['\"]?([A-Za-z0-9%_+/=-]{20
 _NPKI = re.compile(r"(?i)(?:signCert\.der|signPri\.key|NPKI[\\/][^\s'\"]+)")
 # RSA · EC · DSA · OPENSSH · ENCRYPTED · PGP(`… PRIVATE KEY BLOCK`) 모두 같은 머리다.
 _PEM = re.compile(r"-----BEGIN (?:[A-Z0-9]+ ){0,3}PRIVATE KEY(?: BLOCK)?-----")
+_PEM_END = re.compile(r"-----END (?:[A-Z0-9]+ ){0,3}PRIVATE KEY(?: BLOCK)?-----")
+# 키 본문의 조각 — 공백 · 줄바꿈으로 나뉜 base64(PGP 체크섬 `=AbCd` 포함). 영어 낱말(`Thanks`)을
+# 삼키지 않게 숫자 · `+/=` 가 있거나 16자 이상이어야 한다(64자 본문 줄에 숫자가 없을 확률은 10만
+# 분의 2).
+_PEM_PIECE = re.compile(r"(?=[A-Za-z0-9+/=]*[0-9+/=]|[A-Za-z0-9+/=]{16})[A-Za-z0-9+/=]++")
+# 본문 앞의 머리 줄 — `Proc-Type:` · `DEK-Info:` · `Version:` · `Comment:`.
+_PEM_HEADER = re.compile(r"[A-Za-z][A-Za-z-]{0,30}:")
+_PEM_TOKEN = re.compile(r"[ \t\r\n]*+([^ \t\r\n]++)")
+_PEM_BREAK = re.compile(r"[\r\n]")
+# 끝 줄을 찾는 거리 — 4096비트 RSA 키 본문이 3.2KB 다.
+_PEM_REACH = 64 * 1024
+
+
+def _pem_span(text: str, match: re.Match[str]) -> tuple[int, int]:
+    """개인키 머리부터 끝 줄(`-----END … PRIVATE KEY-----`)까지. 끝 줄이 없으면 이어지는 키
+    본문 조각까지.
+
+    ★ 0.1.6 재검토 — 머리 줄만 잡아서, 정책으로 L-SEC-03 을 mask 로 바꾸면 머리만 토큰이 되고 키
+      본문은 원문으로 나갔다(기본 block 에서는 보내지 않는다). 다음 머리까지만 찾아 전체가 선형이다.
+    ★ 0.1.6 2차 재검토 — 끝 줄이 없을 때 `\n` 으로 나눈 줄 단위로 봐서, CR 로만 끊은 본문 · 공백으로
+      이어 붙인 한 줄 본문 · 머리 줄에 이어 쓴 본문이 원문으로 남았다. 이제 조각 단위로 본다.
+    """
+    start, end = match.span()
+    following = text.find("-----BEGIN ", end)
+    limit = min(len(text), end + _PEM_REACH, following if following >= 0 else len(text))
+    closing = _PEM_END.search(text, end, limit)
+    if closing is not None:
+        return start, closing.end()
+    position = end
+    while position < limit:
+        token = _PEM_TOKEN.match(text, position, limit)
+        if token is None:
+            break
+        if _PEM_PIECE.fullmatch(token.group(1)):
+            end = position = token.end()
+        elif _PEM_HEADER.match(token.group(1)):
+            line = _PEM_BREAK.search(text, token.start(1), limit)
+            end = position = limit if line is None else line.start()
+        else:
+            break
+    return start, end
+
+
+# AWS 액세스 키 ID — `AKIA` · `ASIA` + 16자(`_aws_keys`).
+# ★ 0.1.6 4차 — 공백을 지운 보기에서 대문자 법률 문구의 낱말이 이어 붙어(`QUALSIASI ALTRO` →
+#   `…ASIALTRO…`) 키로 잡혀, Apple 라이선스 PDF(이탈리아어 · 핀란드어 · 말레이어 …)가 막혔다.
+# ★ 0.1.6 5차 재검토 — 4차의 "글자뿐이면 앞뒤가 영숫자가 아닐 때만" 은 공백을 지운 보기에서
+#   이웃 낱말(`aws A K I A …H done` → `awsAKIA…Hdone`) · `%3D` · `=3D` 뒤의 키를 놓쳤고,
+#   크로아티아어(`ČAK I AKO JE APPLE`)는 여전히 막혔다.
+# ★ 0.1.6 6차 — 5차는 숫자가 든 키에도 보기 안에서 경계를 요구해서, 0.1.5 · 4차가 잡던 키 —
+#   PDF 표에서 이웃 칸과 붙은 키(`IDAKIA…`), 줄바꿈으로 접혀 다음 줄 `REGION:` · `Active` 와
+#   붙은 키, 띄어 쓴 키 뒤의 `Thanks` — 를 놓쳤다. 이제 숫자가 든 키(base32 키의 96%)는 경계 없이
+#   잡고(0.1.5 처럼), 글자만인 키는 앞뒤가 대문자 · 숫자(모든 문자 체계)가 아니거나 `%XX` ·
+#   `=XX` 뒤일 때 잡는다.
+# ★ 0.1.6 7차 — 6차는 공백을 지운 보기의 키를 원문에서 재서(앞뒤가 글자 · 숫자가 아닌가, 원문을
+#   공백으로 나눈 조각의 길이) 한글 · 가나 · 한자에 붙은 키(`…9986입니다`), 두 조각으로 띄운 키,
+#   8자 미만에서 접힌 키, 묶음 안에 보이지 않는 글자가 든 키, 이스케이프로 색을 입힌 키를 놓쳤고,
+#   글자 사이를 띄운 대문자 머리말(`A S I A  P A C I F I C …`)을 키로 잡았다. 이제 공백이 있던
+#   정규화본(`NormalizedView.spaced`)에서 경계 · 조각을 본다 — 앞뒤가 대문자 · 숫자가 아니면 된다.
+# ★ 0.1.6 8차 — 7차는 띄어 쓴 글자만인 키 옆에 띄어 쓴 글자가 하나만 있어도 머리말로 보아(`K E Y
+#   A K I A …`) 놓쳤고, 크기가 다른 세 조각 이상으로 띄운 키(`AKIA 2E0A8F3B 244C9986`, 0.1.5 는
+#   잡았다)와 `①` · `²` 에 붙은 키도 놓쳤다. 낱말 사이가 글자 사이보다 넓으면 경계고, 가운데
+#   조각마다 네 자 이상에 글자와 숫자가 섞이고 끝 조각도 섞였거나 숫자만 · 두 자 이하면 키다.
+_AWS_KEY = re.compile(r"(?:AKIA|ASIA)[A-Z0-9]{16}")
+_AWS_ESCAPE = re.compile(r"[%=][0-9A-F]{2}")
+
+
+def aws_edge(
+    text: str, start: int, end: int, *, opened: bool = False, closed: bool = False
+) -> bool:
+    """`text[start:end]` 바깥이 키의 경계인가 — 앞뒤가 대문자 · 숫자가 아니거나, 앞이 `%XX` ·
+    `=XX` 다. `opened` · `closed` 는 앞 · 뒤가 이미 경계임을 안다."""
+
+    def inside(char: str) -> bool:  # `①` · `²` · `Ⅰ` 은 글자 · 숫자가 아니다
+        return unicodedata.category(char) in ("Lu", "Lt", "Nd")
+
+    before = (
+        opened
+        or start == 0
+        or not inside(text[start - 1])
+        or (start >= 3 and _AWS_ESCAPE.fullmatch(text, start - 3, start) is not None)
+    )
+    return before and (closed or end >= len(text) or not inside(text[end]))
+
+
+_AWS_BREAK = re.compile(r"[\r\n\x0b\x0c\x85\u2028\u2029]")
+
+
+def aws_spaced_run_ends(text: str, gaps: list[int], start: int, end: int) -> bool:
+    """띄어 쓴 키(공백을 지운 글의 `text[start:end]`, `A K I A …`)의 앞뒤가 띄어 쓴 글자로 이어지지
+    않는가 — 이어지면 띄어 쓴 머리말(`C A U C A S I A N …`)의 일부다. `gaps` 는 글자마다 앞에서 지운
+    공백의 폭이다. 키 안보다 넓은 간격(낱말 사이) · 줄바꿈 너머의 글자와 키에 붙은 낱말(`… D F G H
+    Thanks`)은 경계다. 키 안의 간격이 고르지 않으면(낱말 사이) 머리말이다 — 줄바꿈은 접힌 키라
+    고른 것으로 보되, 그때는 줄바꿈 너머의 글자도 이어진 것이다(★ 9차: 한 줄에 한 글자씩 세로로 쓴
+    `SOUTHEASTASIAPACIFIC…` 과 줄마다 띄어 쓴 머리말을 키로 잡았다)."""
+    inner = {gap for gap in gaps[start + 1 : end] if gap < WIDE_GAP}
+    if len(inner) > 1:
+        return False
+    folded = any(gap >= WIDE_GAP for gap in gaps[start + 1 : end])
+    width = WIDE_GAP if folded else max(inner, default=1)
+
+    def letter(index: int) -> bool:  # 앞뒤가 비어 있는 대문자 · 숫자 한 글자
+        alone = gaps[index] > 0 or index == 0
+        followed = index + 1 >= len(text) or gaps[index + 1] > 0
+        return alone and followed and (text[index].isupper() or text[index].isdigit())
+
+    before = start > 0 and 0 < gaps[start] <= width and letter(start - 1)
+    after = end < len(text) and 0 < gaps[end] <= width and letter(end)
+    return not before and not after
+
+
+def _mixed(chunk: str) -> bool:
+    """글자와 숫자가 함께 있다."""
+    return any(char.isdigit() for char in chunk) and not chunk.isdigit()
+
+
+def aws_split_key(piece: str, *, digits: bool) -> bool:
+    """공백을 지운 보기의 키 후보가 공백이 있던 글(`piece`)에서 키를 나눈 꼴인가.
+
+    받는 꼴: 띄어 쓴 키(`A K I A …`). 숫자가 든 키는 같은 길이로 셋 이상 묶은 키(`AKIA 2E0A 8F3B
+    …`, 끝 묶음은 길이가 달라도 된다), 두 조각으로 띄운 키(`AKIA 2E0A8F3B244C9986`), 가운데
+    묶음이 모두 네 자 이상의 글자 + 숫자이고 끝 묶음도 섞였거나 숫자만 · 두 자 이하인 키(`AKIA
+    2E0A8F3B 244C9986`), 줄을 바꿔 넷 줄까지 접은 키(가운데 줄들의 길이가 같다)도. 숫자만인
+    묶음이 둘 이상(3자 이상)이거나 하나라도 열 자 이상이면 표 · 번호(`ASIA 1200 1350 1420 1600` ·
+    `ASIA 1234567890123456`)다. 낱말이 이어진 글(`ASIAANKUULUVAT APPLEN` · `ASIA 2024 ANNUAL
+    REPORT`)과 글자만인 묶음(`ASIA EAST WEST NEWS DESK`)은 키가 아니다.
+
+    ★ 0.1.6 9차 재검토 — 8차는 섞인 묶음의 크기를 보지 않아 분기 표(`ASIA H1 H2 FY23 H1 H2
+      FY24`)를 키로 잡았다.
+    """
+    chunks = piece.split()
+    if len(chunks) == 1:
+        return True  # 공백 없이 붙어 있다 — 다른 보기와 같다
+    numbers = [len(chunk) for chunk in chunks if chunk.isdigit()]
+    if sum(size >= 3 for size in numbers) >= 2 or max(numbers, default=0) >= 10:
+        return False
+    if all(len(chunk) == 1 for chunk in chunks):
+        return True
+    if not digits:
+        return False  # 글자만인 묶음은 대문자 머리말이다(`ASIA EAST WEST NEWS DESK`)
+    size = len(chunks[0])
+    if len(chunks) >= 3 and all(len(chunk) == size for chunk in chunks[1:-1]):
+        return True
+    if len(chunks) == 2:
+        return True
+    last = chunks[-1]
+    if all(len(chunk) >= 4 and _mixed(chunk) for chunk in chunks[1:-1]) and (
+        _mixed(last) or last.isdigit() or len(last) <= 2
+    ):
+        return True
+    gaps = re.findall(r"\s+", piece.strip())
+    middle = {len(chunk) for chunk in chunks[1:-1]}
+    return (
+        len(chunks) <= 4
+        and all(_AWS_BREAK.search(gap) for gap in gaps)
+        and len(middle) == 1
+        and len(chunks[-1]) <= min(middle)
+    )
+
+
+def _aws_keys(text: str, edges: Callable[[int, int], bool] | None) -> list[tuple[int, int]]:
+    """AWS 키 자리. `edges` 가 있으면(공백을 지운 보기) 숫자와 상관없이 그것으로 경계를 본다."""
+    found: list[tuple[int, int]] = []
+    position = 0
+    while (match := _AWS_KEY.search(text, position)) is not None:
+        start, end = match.span()
+        if edges is not None:
+            accepted = edges(start, end)
+        else:
+            accepted = any(char.isdigit() for char in text[start + 4 : end]) or aws_edge(
+                text, start, end
+            )
+        if accepted:
+            found.append((start, end))
+            position = end
+        else:
+            position = start + 1
+    return found
+
+
 _JWT = re.compile(r"(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}")
 # ★ 길이에 상한을 둔다 — `"mysql://a:" * 5000` 처럼 `@` 가 없으면 시작점마다 끝까지 되짚어
 #   제곱 시간이 들었다(5차 검토). 실제 자격증명은 이 길이 안에 든다.
@@ -239,8 +421,23 @@ def _literal_secret(raw: str, *, env_style: bool, upper_env: bool = False) -> bo
     return has_signal or len(value) >= 16 or (upper_env and len(value) >= 8)
 
 
-def detect_secrets(text: str) -> list[Finding]:
+def detect_secrets(
+    text: str, *, aws_edges: Callable[[int, int], bool] | None = None
+) -> list[Finding]:
+    """`aws_edges` — 공백을 지운 보기에서 AWS 키 후보(보기 안의 자리)를 받을지 공백이 있던
+    글로 본다."""
     findings: list[Finding] = []
+    for start, end in _aws_keys(text, aws_edges):
+        placeholder = _PLACEHOLDER.search(text, start, end) is not None
+        findings.append(
+            Finding(
+                "L-SEC-01",
+                (start, end),
+                0.35 if placeholder else 1.0,
+                "L0",
+                "aws_access_key_placeholder" if placeholder else "aws_access_key",
+            )
+        )
     for pattern, rule in _PREFIX_PATTERNS:
         for match in pattern.finditer(text):
             # ★ 고정밀 prefix 도 플레이스홀더 검사를 거친다. 이 검사가 (A) 단계에
@@ -264,7 +461,9 @@ def detect_secrets(text: str) -> list[Finding]:
     for match in _NPKI.finditer(text):
         findings.append(Finding("L-SEC-03", match.span(), 0.9, "L0", "npki_certificate"))
     for match in _PEM.finditer(text):
-        findings.append(Finding("L-SEC-03", match.span(), 1.0, "L0", "private_key_header"))
+        findings.append(
+            Finding("L-SEC-03", _pem_span(text, match), 1.0, "L0", "private_key_header")
+        )
     for match in _JWT.finditer(text):
         findings.append(Finding("L-SEC-03", match.span(), 0.95, "L0", "jwt_format"))
     for match in _KAKAO_INIT.finditer(text):

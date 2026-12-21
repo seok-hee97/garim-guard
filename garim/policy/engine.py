@@ -5,33 +5,12 @@ from __future__ import annotations
 import re
 
 from garim.models import Finding, Verdict
+from garim.policy.codes import DEFAULT_CODE_MODES, SEVERITY, builtin_mode
 from garim.policy.schema import Mode, PolicyConfig
 
-SEVERITY = {"allow": 0, "mask": 1, "warn": 2, "block": 3}
-
-DEFAULT_CODE_MODES: dict[str, Mode] = {
-    "L-KR-01": "block",
-    "L-KR-02": "block",
-    "L-KR-03": "mask",
-    "L-KR-04": "mask",
-    "L-KR-05": "mask",
-    "L-KR-06": "mask",
-    "L-KR-07": "mask",
-    "L-KR-08": "mask",
-    "L-CM-01": "mask",
-    "L-CM-02": "mask",
-    "L-CM-03": "mask",
-    "L-CM-04": "mask",
-    "L-CT-01": "mask",
-    "L-CT-02": "mask",
-    "L-CT-03": "mask",
-    "L-SEC-01": "block",
-    "L-SEC-02": "block",
-    "L-SEC-03": "block",
-    "L-SEC-04": "block",
-    "L-SEC-05": "warn",
-    "L-DOC-01": "warn",
-}
+# 목록은 정책 검증과 함께 쓴다(`garim.policy.codes`). 여기서도 내보낸다 — 호출부가 이 이름으로
+# 읽는다.
+__all__ = ["DEFAULT_CODE_MODES", "MASK_LABELS", "SEVERITY", "PolicyEngine"]
 
 MASK_LABELS = {
     "L-KR-01": "KR_RRN",
@@ -69,11 +48,18 @@ class PolicyEngine:
     def mode_for(self, code: str) -> Mode:
         if code in self.config.codes:
             return self.config.codes[code]
+        builtin = builtin_mode(code)
         if code in self._custom_modes:
-            return self._custom_modes[code]
+            custom = self._custom_modes[code]
+            # ★ 0.1.6 재검토 — 사용자 패턴의 모드가 같은 코드의 **내장 탐지** 판정까지 바꿨다.
+            #   `code: L-SEC-01, mode: warn` 패턴 하나로 OpenAI 키가 block 에서 warn 이 됐다. 사용자
+            #   패턴은 내장 판정을 올릴 수만 있다 — 낮추려면 `codes:` 에 적는다(스키마도 막는다).
+            if builtin is not None and SEVERITY[builtin] > SEVERITY[custom]:
+                return builtin  # type: ignore[return-value]
+            return custom
         if code.startswith("A-"):
             return "warn"
-        return DEFAULT_CODE_MODES.get(code, self.config.defaults.verdict)
+        return builtin or self.config.defaults.verdict  # type: ignore[return-value]
 
     def threshold_for(
         self, finding: Finding, content_type: str, *, origin: str | None = None
@@ -125,19 +111,28 @@ class PolicyEngine:
         않는다. 시스템 프롬프트에 하드코딩된 API 키가 시크릿 유출의 대표 사례이므로
         오히려 강화해야 할 자리다.
         """
-        policy = self.config.origin_policy
-        if not policy.trust_declared:
+        if not self.config.origin_policy.trust_declared:
             return findings
-        kept: list[Finding] = []
-        for finding in findings:
-            if (
-                finding.is_attack
-                and origins.get(finding.segment_idx) == "system"
-                and finding.code in policy.system_suppress_codes
-            ):
-                continue
-            kept.append(finding)
-        return kept
+        return [
+            finding
+            for finding in findings
+            if not self.suppressed_by_origin(finding, origins.get(finding.segment_idx))
+        ]
+
+    def suppressed_by_origin(self, finding: Finding, origin: str | None) -> bool:
+        """trust_declared 일 때 system 세그먼트의 이 공격 탐지를 지우는가.
+
+        ★ 0.1.6 재검토 — 지우기를 겹침 병합 **뒤에** 해서, strict 에서 같은 자리의 A-INJ-01(지울
+          코드) 과 A-LEAK-01(block)이 병합에서 A-INJ-01 하나로 합쳐진 뒤 통째로 지워졌다. 병합
+          앞에서 부른다.
+        """
+        policy = self.config.origin_policy
+        return (
+            policy.trust_declared
+            and finding.is_attack
+            and origin == "system"
+            and finding.code in policy.system_suppress_codes
+        )
 
     def origin_verdict_cap(
         self, findings: list[Finding], origins: dict[int, str]

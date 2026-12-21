@@ -332,13 +332,18 @@ class OnnxL1Backend:
         import numpy as np
 
         del origin, content_type  # origin/type decisions are applied outside the model
+        # ★ 0.1.6 재검토 — `truncation=True` 는 넘치는 뒤를 조용히 버렸다(정규화로 늘어난 입력에서
+        #   이름이 가려지지 않았고 degraded 도 아니었다). 파이프라인이 `max_length` 에 맞춰 나눠
+        #   넣는다. 그래도 넘치면 자르지 않고 실패한다 — 파이프라인이 degraded(`l1_error`)로 알린다.
         encoded = self.tokenizer(
             text,
-            truncation=True,
-            max_length=self.max_length,
+            truncation=False,
             return_offsets_mapping=True,
             return_tensors="np",
         )
+        length = int(encoded["input_ids"].shape[-1])
+        if length > self.max_length:
+            raise ValueError(f"L1 input is {length} tokens; the model reads {self.max_length}")
         offsets = [tuple(map(int, pair)) for pair in encoded.pop("offset_mapping")[0]]
         feed = {name: value for name, value in encoded.items() if name in self.input_names}
         # ★ §6.2.2 는 "규칙별 카운트를 log1p 스케일"을 요구한다. 초판은 원시 카운트를

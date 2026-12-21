@@ -88,17 +88,35 @@ def scan(root: Path) -> list[tuple[Path, int]]:
     return hits
 
 
-def scan_messages(root: Path) -> list[str]:
-    """체크아웃에 있는 커밋 메시지(CI 의 얕은 체크아웃이면 HEAD 하나)에서 후보가 든 커밋.
+class HistoryUnavailable(RuntimeError):
+    """커밋 메시지를 다 읽지 못했다 — 통과라고 말할 근거가 없다."""
+
+
+def scan_messages(root: Path, *, full_history: bool = False) -> list[str]:
+    """HEAD 에서 닿는 모든 커밋 메시지에서 후보가 든 커밋.
 
     ★ 2026-10-29 — 파일만 봐서, 커밋 메시지 두 곳에 적은 합성 주민번호가 공개 이력에 남았다.
       지우려면 이력을 다시 쓰고 저장소를 다시 만들어야 했다.
+    ★ 0.1.6 재검토 — CI 체크아웃이 얕아(커밋 하나) PR 의 나머지 커밋 메시지를 보지 못했고, `git log`
+      가 실패하면 빈 목록을 돌려 통과했다. 실패는 실패로 내고, `full_history` 면 얕은 저장소도
+      거절한다.
     """
+    if full_history:
+        shallow = subprocess.run(
+            ["git", "rev-parse", "--is-shallow-repository"],
+            cwd=root,
+            capture_output=True,
+            text=True,
+        )
+        if shallow.returncode != 0 or shallow.stdout.strip() != "false":
+            raise HistoryUnavailable(
+                "the checkout is shallow; fetch the full history (actions/checkout fetch-depth: 0)"
+            )
     output = subprocess.run(
         ["git", "log", "--format=%H%x00%B%x01"], cwd=root, capture_output=True, text=True
     )
     if output.returncode != 0:
-        return []
+        raise HistoryUnavailable(f"git log failed: {output.stderr.strip()[:200]}")
     hits = []
     for record in output.stdout.split("\x01"):
         sha, _, body = record.strip("\n").partition("\x00")
@@ -107,10 +125,15 @@ def scan_messages(root: Path) -> list[str]:
     return hits
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
+    arguments = sys.argv[1:] if argv is None else argv
     root = Path(__file__).resolve().parents[1]
     hits = scan(root)
-    messages = scan_messages(root)
+    try:
+        messages = scan_messages(root, full_history="--full-history" in arguments)
+    except HistoryUnavailable as exc:
+        print(f"cannot check commit messages: {exc}")
+        return 1
     if hits or messages:
         print("checksum-valid resident-number candidate found; values are redacted")
         for path, line in hits[:20]:
@@ -120,7 +143,7 @@ def main() -> int:
         return 1
     print(
         f"OK: no checksum-valid resident-number candidate in {len(visible_files(root))} files "
-        "and the checked-out commit messages"
+        "and every commit message reachable from HEAD"
     )
     return 0
 

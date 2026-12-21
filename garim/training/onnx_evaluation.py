@@ -6,9 +6,9 @@ from collections import defaultdict
 from typing import Any
 
 from garim.detect.l1 import OnnxL1Backend
+from garim.detect.pipeline import l1_windows
 from garim.normalize.chain import normalize
 from garim.normalize.offsets import to_source_span
-from garim.segment.chunk import chunk_text
 from garim.training.data import CorpusRecord
 from garim.training.teachers import ATTACK_LABELS
 
@@ -32,11 +32,14 @@ def evaluate_onnx_records(
 
     for record in records:
         bundle = normalize(record.text)
-        chunks = chunk_text(
+        # ★ 0.1.6 3차 재검토 — `max_length` 로 자른 창을 다시 토큰화하면 513 토큰이 되기도 해서,
+        #   자르지 않고 실패하는 L1 에서 평가가 멈췄다. 제품의 창 나누기(`l1_windows`)를 쓴다 —
+        #   제품처럼 코드 블록 · 원문 조각으로 먼저 나누지는 않는다.
+        chunks = l1_windows(
             bundle.norm.text,
+            backend,
             chunk_size=backend.max_length,
             chunk_overlap=chunk_overlap,
-            tokenizer=backend.tokenizer,
         )
         attack_candidates: list[tuple[str, float]] = []
         for chunk in chunks:

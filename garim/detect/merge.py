@@ -14,7 +14,7 @@ ModeResolver = Callable[[str], str]
 
 _STREAM_ORDER = {"raw": 0, "norm": 1, "nospace": 2, "base64": 3, "hex": 3, "l1": 4}
 # 글자를 지워 원문과 경계가 어긋나는 스트림 — 공백 제거 · 된소리 되돌림.
-_LOSSY_STREAMS = frozenset({"nospace", "detensified"})
+_LOSSY_STREAMS = frozenset({"nospace", "stripped", "detensified"})
 
 
 def overlaps(left: tuple[int, int], right: tuple[int, int]) -> bool:

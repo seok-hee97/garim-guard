@@ -6,20 +6,21 @@ import re
 from collections import defaultdict
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
-from time import perf_counter
+from time import monotonic, perf_counter
 
 from garim.detect.l1 import L1Backend
 from garim.detect.l2 import L2_LABELS, L2Backend, L2ParseError
 from garim.detect.merge import ModeResolver, merge_overlaps
 from garim.detect.pipeline import (
     DetectionPipeline,
+    L1Budget,
     PipelineResult,
     _evasion_codes,
     attack_code_for,
 )
-from garim.mask.vault import Vault, mask_text
+from garim.mask.vault import Vault, masked_layout, source_span
 from garim.models import CheckResult, ContentType, Finding, Origin, Segment
-from garim.normalize.chain import normalize
+from garim.normalize.chain import draws_in_terminal, normalize
 from garim.policy.engine import MASK_LABELS, SEVERITY, PolicyEngine
 from garim.policy.schema import PolicyConfig, load_policy
 from garim.segment.chunk import chunk_text
@@ -29,6 +30,13 @@ from garim.segment.split import split_text
 # L2 는 토크나이저가 없다. `chunk_text` 의 문자 모드(토큰당 0.5자)로 약 2,000자 / 겹침 200자.
 _L2_CHUNK_TOKENS = 4000
 _L2_OVERLAP_TOKENS = 400
+# 한 검사에서 읽지 못하는 답이 이만큼 나오면 남은 L2 판정을 건너뛴다.
+_L2_PARSE_ERRORS_PER_CHECK = 2
+# 판정기가 시간 초과 · 연결 실패를 내면 이 시간 동안 같은 Inspector 는 L2 를 부르지 않는다 — 프록시
+# 요청 하나의 본문 · 필드 · 문서 검사, 라이브러리 세션의 다음 몇 번의 검사.
+_L2_COOLDOWN_SECONDS = 30.0
+# 가린 글을 다시 검사하는 횟수 — 덮인 값이 겹겹이 쌓여 있어도 이 안에 끝나지 않으면 막는다.
+_MASK_ROUNDS = 4
 # JSON 의 `\ud800` 처럼 짝이 없는 surrogate — UTF-8 로 인코딩할 수 없는 유일한 str 코드 포인트다.
 _LONE_SURROGATE = re.compile("[\ud800-\udfff]")
 
@@ -62,6 +70,8 @@ class Inspector:
         self.pipeline = DetectionPipeline(self.policy, l1_backend)
         self.l2_backend = l2_backend
         self.vault = vault or Vault(scope="session")
+        # L2 백엔드가 시간 초과 · 연결 실패를 낸 뒤 다시 부르지 않는 시각(`monotonic`).
+        self._l2_down_until = 0.0
         backend_max_length = getattr(l1_backend, "max_length", None)
         if isinstance(backend_max_length, int) and config.limits.chunk_size > backend_max_length:
             raise ValueError(
@@ -107,6 +117,13 @@ class Inspector:
                 capped.append(replace(segment, text=text))
             inputs = capped
             degraded_reasons.append("input_truncated")
+
+        # 입력에 원래 있는 `<PHONE_1>` 같은 글자는 이번에 가릴 것이 없어도 예약한다.
+        # ★ 0.1.6 재검토 — 가릴 때만 예약해서, 1턴에 사용자가 쓴 `<PHONE_1>` 을 2턴의 실제 번호가
+        #   그대로 받았고, 응답의 `<PHONE_1>` 이 실제 번호로 복원됐다(`missing=False`). 볼트는 세션
+        #   수명이다.
+        for segment in inputs:
+            self.vault.reserve_literals(segment.text)
 
         started = perf_counter()
         findings: list[Finding] = []
@@ -226,6 +243,7 @@ class Inspector:
             degraded = True
             forced_warn = True
             degraded_reasons.append("l1_chunk_cap")
+        l1_budget = L1Budget(l1_chunk_cap)
         for job in selected_jobs:
             try:
                 accumulate(
@@ -237,6 +255,7 @@ class Inspector:
                         source_offset=job.source_offset,
                         use_l0=False,
                         use_l1=True,
+                        l1_budget=l1_budget,
                     ),
                     include_delta=False,
                 )
@@ -244,8 +263,18 @@ class Inspector:
                 degraded = True
                 forced_warn = True
                 degraded_reasons.append("l1_pipeline_error")
+        if l1_budget.exhausted and "l1_chunk_cap" not in degraded_reasons:
+            degraded = True
+            forced_warn = True
+            degraded_reasons.append("l1_chunk_cap")
 
-        if mode == "thorough" and self.l2_backend is not None:
+        if mode == "thorough" and self.l2_backend is not None and monotonic() < self._l2_down_until:
+            # ★ 0.1.6 2차 재검토 — 한 요청 안에서 실패를 기억하지 않아, 프록시가 본문 · 필드 ·
+            #   문서를 따로 검사할 때마다 죽은 판정기를 다시 기다렸다(기본 30초 × 3).
+            degraded = True
+            forced_warn = True
+            degraded_reasons.append("l2_skipped_after_error")
+        elif mode == "thorough" and self.l2_backend is not None:
             l2_jobs = [
                 _L1Job(
                     piece.text,
@@ -270,7 +299,8 @@ class Inspector:
                 forced_warn = True
                 degraded_reasons.append("l2_chunk_cap")
             l2_started = perf_counter()
-            for job in selected_l2:
+            parse_errors = 0
+            for job_index, job in enumerate(selected_l2):
                 try:
                     findings.extend(self._l2_findings(job))
                 except L2ParseError:
@@ -278,15 +308,33 @@ class Inspector:
                     degraded = True
                     forced_warn = True
                     degraded_reasons.append("l2_parse_error")
+                    # ★ 0.1.6 2차 재검토 — 읽지 못하는 답을 내게 하는 입력이면 청크마다 다시 불러
+                    #   (백엔드의 재시도까지) 한 요청에 22번 판정기를 돌렸다. 두 번째에서 멈춘다.
+                    parse_errors += 1
+                    if parse_errors >= _L2_PARSE_ERRORS_PER_CHECK:
+                        if job_index + 1 < len(selected_l2):
+                            degraded_reasons.append("l2_skipped_after_error")
+                        break
                 except KeyboardInterrupt:
                     raise
                 except BaseException as exc:  # 백엔드 경계 — pipeline.py 의 L1 과 같다
                     degraded = True
                     forced_warn = True
                     degraded_reasons.append(f"l2_error:{type(exc).__name__}")
+                    # ★ 0.1.6 재검토 — 판정기가 시간 초과 · 연결 실패를 내도 남은 청크 × 스트림을
+                    #   끝까지 다시 불렀다(한 요청에 24회, 기본 제한 30초면 10분이 넘는다). 백엔드가
+                    #   실패하면 이 요청에서는 더 부르지 않는다.
+                    self._l2_down_until = monotonic() + _L2_COOLDOWN_SECONDS
+                    if job_index + 1 < len(selected_l2):
+                        degraded_reasons.append("l2_skipped_after_error")
+                    break
             latency["l2"] += (perf_counter() - l2_started) * 1000
 
-        if internal_segments > self.policy.config.limits.max_segments:
+        # ★ 0.1.6 재검토 — 상한을 내부 조각(`split_text`) 수에 걸어서, 코드 블록 33개가 든 평범한
+        #   문서 하나가 warn · degraded(`segment_cap_exceeded`)가 되고 `garim scan` 이 3 을 냈다.
+        #   조각마다의 L1 은 `max_l1_chunks` 가 묶고 L0 는 전량 돈다 — 상한은 호출자가 넘긴 세그먼트
+        #   수다.
+        if len(inputs) > self.policy.config.limits.max_segments:
             # ★ 사유를 안 적으면 감사 로그가 "무언가 나빠졌다" 까지만 말한다. 다른
             #   강등 경로는 전부 사유를 남기는데(`input_truncated`·`l0_error`·
             #   `l1_pipeline_error`) 이 자리만 비어 있어 `degraded_reasons=[]` 인 채
@@ -297,8 +345,9 @@ class Inspector:
 
         # ★ origin 정책 — trust_declared 일 때만 공격 축 강등 (§2.5b)
         origins = {idx: segment.origin for idx, segment in enumerate(inputs)}
-        findings = _merge_across_chunks(findings, self.policy.mode_for)
+        # 지우기를 먼저 한다 — 병합 뒤에 지우면 같은 자리의 다른 공격 탐지까지 함께 사라진다.
         findings = self.policy.apply_origin_policy(findings, origins)
+        findings = _merge_across_chunks(findings, self.policy.mode_for)
 
         leaks = sorted((finding for finding in findings if not finding.is_attack), key=_finding_key)
         attacks = sorted((finding for finding in findings if finding.is_attack), key=_finding_key)
@@ -319,25 +368,26 @@ class Inspector:
             if finding.mask_required or self.policy.mode_for(finding.code) == "mask"
         ]
         if verdict != "block" and maskable:
-            for segment in inputs:
-                self.vault.reserve_literals(segment.text)
             by_segment: dict[int, list[Finding]] = defaultdict(list)
             for finding in maskable:
                 by_segment[finding.segment_idx].append(finding)
-            rendered = [
-                mask_text(
-                    segment.text,
-                    by_segment.get(index, []),
-                    vault=self.vault,
-                    labels=MASK_LABELS,
+            rendered: list[str] = []
+            for index, segment in enumerate(inputs):
+                masked = self._settled_mask(
+                    segment, by_segment.get(index, []), index, segment_types.get(index, "unknown")
                 )
-                for index, segment in enumerate(inputs)
-            ]
-            result_vault = self.vault
-            if single_input:
-                masked_text = rendered[0]
+                if masked is None:
+                    verdict = "block"
+                    degraded = True
+                    degraded_reasons.append("mask_unsettled")
+                    break
+                rendered.append(masked)
             else:
-                masked_segments = rendered
+                result_vault = self.vault
+                if single_input:
+                    masked_text = rendered[0]
+                else:
+                    masked_segments = rendered
 
         latency["total"] = (perf_counter() - started) * 1000
         return CheckResult(
@@ -353,6 +403,53 @@ class Inspector:
             latency_ms={key: round(value, 3) for key, value in latency.items()},
             degraded_reasons=sorted(set(degraded_reasons)),
         )
+
+    def _settled_mask(
+        self,
+        segment: Segment,
+        findings: list[Finding],
+        segment_idx: int,
+        content_type: ContentType,
+    ) -> str | None:
+        """가린 글. 가리고 나서 새 값이 드러나면 그 값까지 가리고, 끝나지 않으면 None 이다.
+
+        ★ 0.1.6 8차 재검토 — 토큰이 가린 글보다 짧으면, 터미널이 그린 화면에서 그 밑에 덮여 있던
+          글자가 드러난다. CR 로 덮어 화면에 없던 전화번호가, 위의 전자우편을 가린 글을 그리면
+          나타났다. 터미널이 덮어 그릴 수 있는 글만 다시 검사한다.
+        """
+        masked, layout = masked_layout(segment.text, findings, vault=self.vault, labels=MASK_LABELS)
+        if not findings or not draws_in_terminal(segment.text):
+            return masked
+        for _ in range(_MASK_ROUNDS):
+            try:
+                result = self.pipeline.scan(
+                    masked,
+                    origin=segment.origin,
+                    content_type=content_type,
+                    segment_idx=segment_idx,
+                    use_l0=True,
+                    use_l1=False,
+                )
+            except Exception:
+                return None
+            revealed: list[Finding] = []
+            for finding in result.findings:
+                if finding.is_attack:
+                    continue
+                mode = self.policy.mode_for(finding.code)
+                if mode == "block":
+                    return None
+                if mode == "mask" or finding.mask_required:
+                    revealed.append(finding)
+            if not revealed:
+                return masked
+            findings = findings + [
+                replace(finding, span=source_span(finding.span, layout)) for finding in revealed
+            ]
+            masked, layout = masked_layout(
+                segment.text, findings, vault=self.vault, labels=MASK_LABELS
+            )
+        return None
 
     def _l2_findings(self, job: _L1Job) -> list[Finding]:
         """Judge one chunk on the recovered streams; the first attack label wins.

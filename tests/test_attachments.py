@@ -478,11 +478,14 @@ def test_documents_with_leading_bytes_are_still_documents() -> None:
     assert attachments.document_kind(b"note: files start with %PDF-1.7") is None
 
 
-def test_text_with_an_example_pdf_after_it_is_still_text() -> None:
+def test_text_with_an_example_pdf_after_it_is_still_inspected() -> None:
     """★ `%PDF-` 를 어디서든 찾던 판은 전화번호 뒤에 예제 PDF 를 붙인 텍스트를 PDF 로 읽고 번호를
-    버렸다."""
+    버렸다. ★ 0.1.6 — 그래서 머리를 앞 1KB 에서만 찾았더니, 1.1KB 뒤에 둔 압축 PDF 가 이진으로
+    나갔다. 이제 PDF 로 읽고, 머리 앞의 글도 검사한다."""
+    pytest.importorskip("pypdf")
     note = ("메모 " * 600 + f"주민번호 {_rrn()}\n").encode() + _pdf("Hello world")
-    assert attachments.document_kind(note) is None
+    assert attachments.document_kind(note) == "pdf"
+    assert _rrn() in (extract_document(note).text or "")
     assert _proxy_status(_request(note, "text/plain"))[0] == 400
 
 

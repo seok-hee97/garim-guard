@@ -217,25 +217,73 @@ def _is_scan_target(relative: Path) -> bool:
     return not name.startswith(".") and (suffix in _TEXT_SUFFIXES or suffix in DOCUMENT_SUFFIXES)
 
 
-def _iter_files(path: Path) -> tuple[list[Path], list[str], int]:
-    """검사할 파일, 읽지 못한 디렉터리, 형식 필터로 뺀 파일 수.
+def _iter_files(path: Path) -> tuple[list[Path], list[str], int, int]:
+    """검사할 파일, 읽지 못한 디렉터리, 형식 필터로 뺀 파일 수, 건너뛴 숨은 디렉터리 수.
 
     ★ 전수 검토 — `rglob` 은 열 수 없는 하위 디렉터리를 조용히 건너뛰어, 권한 없는 디렉터리의
       주민번호 파일을 두고도 0 을 냈다. 읽지 못한 디렉터리는 검사하지 못한 것으로 알린다.
+    ★ 0.1.6 재검토 — 심볼릭 링크 디렉터리도 같은 구멍이었다(`os.walk` 는 따라가지 않는다). 루트 안의
+      숨지 않은 곳을 가리키면 그 실제 경로로 검사하고, 그 밖을 가리키면 검사하지 못한 것으로 알린다.
+    ★ 0.1.6 3차 재검토 — 루트 안의 숨은 곳을 가리키는 링크(pnpm 의 `node_modules/x` →
+      `node_modules/.pnpm/…`)까지 "검사하지 못함"(종료 코드 3)으로 알려, pnpm 프로젝트마다 실패했다.
+      숨은 디렉터리처럼 세어 알리기만 한다.
+    ★ 0.1.6 4차 — 같은 숨은 디렉터리를 가리키는 링크마다 하나씩 더 세었고(pnpm 링크 5개 → "6
+      hidden directories"), 대소문자만 다른 루트(`B5ROOT` 로 연 `b5root`)에서는 루트 안을 가리키는
+      절대 경로 링크를 밖으로 보았다(APFS 는 대소문자를 가리지 않는다). 숨은 디렉터리는 실제 경로로
+      한 번씩 세고, 루트 안인지는 문자열이 아니라 같은 파일인지로 본다.
     """
     if path.is_file():
-        return [path], [], 0
+        return [path], [], 0, 0
     if not path.is_dir():
         raise ValueError(f"path does not exist: {path}")
+    root = path.resolve()
+    root_stat = root.stat()
     files: list[Path] = []
     errors: list[str] = []
     excluded = 0
+    # 숨은 디렉터리는 장치 · inode 로 한 번씩 센다 — ★ 0.1.6 5차 재검토: 실제 경로 문자열로 세어,
+    # 대소문자만 다른 루트(`B5ROOT`)에서는 `.pnpm` 하나가 걸음 쪽 경로와 링크 쪽 경로로 두 번
+    # 세였다.
+    hidden: set[tuple[int, int] | str] = set()
+
+    def count_hidden(directory: Path) -> None:
+        try:
+            status = directory.stat()
+        except OSError:
+            hidden.add(str(directory))
+            return
+        hidden.add((status.st_dev, status.st_ino))
 
     def unreadable(error: OSError) -> None:
         errors.append(f"{error.filename}: {type(error).__name__}")
 
+    def inside(link: Path) -> bool | None:
+        """링크가 루트 안을 가리키면 True(숨은 곳이면 그 숨은 디렉터리를 세고 None), 밖이면
+        False."""
+        target = link.resolve()
+        ancestor = _ancestor(target, root_stat)
+        if ancestor is None:
+            return False
+        parts = target.relative_to(ancestor).parts
+        for depth, part in enumerate(parts):
+            if part.startswith("."):
+                count_hidden(ancestor.joinpath(*parts[: depth + 1]))
+                return None
+        return True
+
     for directory, subdirectories, names in os.walk(path, onerror=unreadable):
-        subdirectories[:] = sorted(name for name in subdirectories if not name.startswith("."))
+        kept: list[str] = []
+        for name in sorted(subdirectories):
+            candidate = Path(directory) / name
+            if name.startswith("."):
+                count_hidden(candidate)
+                continue
+            if candidate.is_symlink():
+                if inside(candidate) is False:
+                    errors.append(f"{candidate}: symlinked directory not followed")
+                continue
+            kept.append(name)
+        subdirectories[:] = kept
         for name in names:
             candidate = Path(directory) / name
             if not candidate.is_file():
@@ -244,7 +292,19 @@ def _iter_files(path: Path) -> tuple[list[Path], list[str], int]:
                 files.append(candidate)
             else:
                 excluded += 1
-    return sorted(files), errors, excluded
+    return sorted(files), errors, excluded, len(hidden)
+
+
+def _ancestor(target: Path, root_stat: os.stat_result) -> Path | None:
+    """`target` 이나 그 부모 가운데 루트와 같은 디렉터리(문자열이 아니라 장치 · inode 로 본다 —
+    대소문자를 가리지 않는 APFS 에서 `B5ROOT` 와 `b5root` 는 같다). 없으면 None."""
+    for ancestor in (target, *target.parents):
+        try:
+            if os.path.samestat(ancestor.stat(), root_stat):
+                return ancestor
+        except OSError:
+            return None
+    return None
 
 
 def _windows(text: str, limit: int) -> list[tuple[int, str]]:
@@ -408,8 +468,14 @@ def main(argv: list[str] | None = None) -> int:
         highest = 0
         seen = 0
         root = Path(args.path).resolve()
-        targets, unreadable, excluded = _iter_files(Path(args.path))
+        targets, unreadable, excluded, hidden = _iter_files(Path(args.path))
         skipped: list[str] = [f"{entry} (directory)" for entry in unreadable]
+        partial: list[str] = []  # 검사했지만 일부를 읽지 못한 파일(글이 없는 PDF 의 바깥 글)
+        if hidden:
+            print(
+                f"garim: {hidden} hidden directories not inspected (.git · .venv …)",
+                file=sys.stderr,
+            )
         if excluded:
             print(
                 f"garim: {excluded} files not inspected — not a type garim scans "
@@ -418,7 +484,7 @@ def main(argv: list[str] | None = None) -> int:
             )
         for path in targets:
             seen += 1
-            if root.is_dir() and not path.resolve().is_relative_to(root):
+            if root.is_dir() and _ancestor(path.resolve(), root.stat()) is None:
                 # ★ 파일 심볼릭 링크를 따라 스캔 루트 밖(`../outside/private.conf`)을 읽고
                 #   마스킹본을 출력했다(5차 검토). 루트 밖은 검사 대상이 아니다.
                 skipped.append(f"{path}: symlink outside scan root")
@@ -435,6 +501,11 @@ def main(argv: list[str] | None = None) -> int:
                     extraction = extract_document(raw)
                     if extraction is not None and extraction.text is not None:
                         source = extraction.text
+                        if extraction.reason is not None:
+                            # 글이 없는 PDF — 바깥 글은 검사하지만 본문은 검사하지 못했다.
+                            # ★ 0.1.6 4차: `skipped` 에 넣어 "0 of 1 files" · 4 가 되었고, 바깥
+                            #   글의 block 이 실행 오류로 가려졌다. 검사한 파일이다 — degraded(3).
+                            partial.append(f"{path}: {extraction.reason}")
                     else:
                         reason = extraction.reason if extraction is not None else "not a document"
                         fallback = None
@@ -469,12 +540,14 @@ def main(argv: list[str] | None = None) -> int:
             highest = _heavier(highest, code)
         for entry in skipped:
             print(f"garim: skipped (not inspected) {entry}", file=sys.stderr)
+        for entry in partial:
+            print(f"garim: partly inspected {entry}", file=sys.stderr)
         if (seen or unreadable) and seen + len(unreadable) == len(skipped):
             # 파일은 있었는데 한 건도 검사하지 못했다 — 통과라고 말할 근거가 없다.
-            what = f"0 of {seen} files" if seen else "0 files (directory not readable)"
+            what = f"0 of {seen} files" if seen else "0 files (directories not inspected)"
             print(f"garim: inspected {what}; refusing to report success", file=sys.stderr)
             return 4
-        if skipped:
+        if skipped or partial:
             # ★ 일부만 읽은 경우는 0 이 나왔다. CP949 한글 파일 하나가 검사되지 않아도
             #   나머지가 깨끗하면 CI 게이트가 통과했다 — 검사가 불완전하면 degraded(3)다.
             return _heavier(highest, 3)

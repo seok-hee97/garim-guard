@@ -55,9 +55,9 @@ def main() -> int:
     from garim import Inspector
     from garim.backends import load_backend
     from garim.detect.l1 import OnnxL1Backend
+    from garim.detect.pipeline import l1_windows
     from garim.normalize.chain import normalize
     from garim.normalize.offsets import to_source_span
-    from garim.segment.chunk import chunk_text
     from garim.training.data import load_jsonl
 
     backend = (
@@ -67,9 +67,8 @@ def main() -> int:
     )
     inspector = Inspector(args.policy, l1_backend=backend)
     threshold = inspector.policy.config.thresholds.l1_pii
-    # 토크나이저가 없는 백엔드는 런타임과 같이 보수적 문자 기준으로 자른다.
-    chunk_size = getattr(backend, "max_length", inspector.policy.config.limits.chunk_size)
-    tokenizer = getattr(backend, "tokenizer", None)
+    # 토크나이저가 없는 백엔드는 런타임과 같이 정책의 `chunk_size` 를 문자 예산으로 쓴다.
+    chunk_size = inspector.policy.config.limits.chunk_size
 
     gold: dict[str, set] = defaultdict(set)
     raw: dict[str, set] = defaultdict(set)
@@ -83,11 +82,12 @@ def main() -> int:
             for span in record.spans:
                 gold[source].update((record.id, p, span.label) for p in range(span.start, span.end))
             bundle = normalize(record.text)
-            for chunk in chunk_text(
-                bundle.norm.text,
-                chunk_size=chunk_size,
-                chunk_overlap=64,
-                tokenizer=tokenizer,
+            # ★ 0.1.6 3차 재검토 — `max_length` 로 자른 창을 다시 토큰화하면 513 토큰이 되기도
+            #   해서(380개 중 9개), 자르지 않고 실패하는 L1 에서 이 도구가 멈췄다. 제품의 창
+            #   나누기(`l1_windows`)를 쓴다 — 제품처럼 코드 블록 · 원문 조각으로 먼저 나누지는
+            #   않는다.
+            for chunk in l1_windows(
+                bundle.norm.text, backend, chunk_size=chunk_size, chunk_overlap=64
             ):
                 output = backend.infer(
                     chunk.text,

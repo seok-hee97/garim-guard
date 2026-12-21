@@ -28,12 +28,16 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import copy
 import json
 import math
 import re
 import socket
+import threading
+import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -46,6 +50,8 @@ from garim.attachments import (
     Extraction,
     document_kind,
     extract_document,
+    pdf_candidate,
+    text_views,
 )
 from garim.detect.l1 import L1Backend
 from garim.detect.l2 import L2Backend
@@ -65,6 +71,18 @@ ROLE_TO_ORIGIN: dict[str, Origin] = {
     "function": "tool",
 }
 MAX_BODY_BYTES = 8 * 1024 * 1024
+# 상류 응답 본문 상한 — ★ 0.1.6 재검토: 상한 없이 통째로 읽어, 잘못된 상류 하나가 프록시 메모리를
+# 끝없이 채울 수 있었다.
+MAX_UPSTREAM_BYTES = 32 * 1024 * 1024
+# 동시에 처리하는 연결 수 — ★ 0.1.6 재검토: 연결마다 스레드를 끝없이 띄웠다. 넘치면 503 이다.
+MAX_CONNECTIONS = 64
+# 요청 본문을 다 받을 때까지의 시간 — 소켓 읽기마다의 제한(60초)만 있어서, 바이트를 조금씩 흘리는
+# 연결이 스레드를 한없이 붙잡았다.
+BODY_DEADLINE_SECONDS = 60.0
+# 요청 줄과 헤더를 다 받을 때까지의 시간(유지 연결에서 다음 요청을 기다리는 시간 포함). ★ 0.1.6 2차
+# 재검토 — 헤더를 1바이트씩 흘리는 연결 64개가 연결 상한을 다 차지해 다른 요청을 모두 503 으로
+# 막았다.
+HEADER_DEADLINE_SECONDS = 30.0
 
 
 class ProxyError(Exception):
@@ -226,11 +244,107 @@ _UNSCANNED_REQUEST_KEYS = frozenset(
 #   (`4111111111111111`)이 이진처럼 보일 수 있다. ★ 재검토: 파일 서명 목록으로 가르던 판은 `BM`
 #   으로 시작하는 텍스트를 건너뛰었고, 서명이 목록에 없는 큰 첨부(HWP · 줄바꿈 base64)를 막았다.
 _BINARY_PARTS = (("image_url", "url"), ("input_audio", "data"), ("file", "file_data"))
-# 대소문자를 가리지 않는다 — `DATA:` · `;BASE64,` 도 data URL 이다(재검토).
-_DATA_URL = re.compile(
-    r"(?P<prefix>data:(?P<mime>[^,]*?)(?:;[^,;]*)*?;\s*base64,)(?P<body>.*)", re.S | re.I
-)
 _SHORT_PAYLOAD = 256
+
+
+def _data_url(value: str) -> tuple[str, str] | None:
+    """base64 data URL 이면 (쉼표까지의 머리, 본문). 아니면 None.
+
+    대소문자를 가리지 않는다 — `DATA:` · `;BASE64,` 도 data URL 이다(재검토). `; base64` 처럼
+    매개변수 앞뒤 공백도 받는다.
+
+    ★ 0.1.6 재검토 — 정규식(`data:[^,]*?(?:;[^,;]*)*?;\\s*base64,`)이 쉼표 없는 `;` 열에서 되짚기를
+      거듭해, 24KB 요청 하나가 14초 동안 GIL 을 잡고 다른 요청까지 멈췄다. 첫 쉼표까지 잘라 본다.
+    """
+    if value[:5].lower() != "data:":
+        return None
+    comma = value.find(",")
+    if comma < 0:
+        return None
+    # URL 파서(WHATWG)는 탭 · 줄바꿈을 먼저 지운다 — `;ba\tse64` 도 base64 다.
+    parameters = value[5:comma].translate(_URL_DROPPED).split(";")
+    if len(parameters) < 2 or parameters[-1].strip().lower() != "base64":
+        return None
+    return value[: comma + 1], value[comma + 1 :]
+
+
+_URL_DROPPED = str.maketrans("", "", "\t\n\r")
+# 앞뒤에서 걷는 글자 — C0 제어 문자 · 공백과 유니코드 공백(가장 큰 것이 U+3000).
+_URL_EDGE = "".join(chr(code) for code in range(0x3001) if code < 0x21 or chr(code).isspace())
+# 탭 · 줄바꿈이 낀 `data:` 스킴(`da\tta:`) — URL 파서는 그 글자를 먼저 지운다.
+_DATA_SCHEME = re.compile(r"[\t\n\r]*+d[\t\n\r]*+a[\t\n\r]*+t[\t\n\r]*+a[\t\n\r]*+:", re.I)
+
+
+def _url_trimmed(value: str) -> str:
+    """앞뒤 공백과 C0 제어 문자를 걷은 값 — URL 파서(WHATWG)는 `\x01data:…` 도 data URL 로
+    읽는다. 스킴에 낀 탭 · 줄바꿈(`da\tta:`)도 URL 파서는 지운다.
+
+    ★ 0.1.6 6차 — 두 글자 집합을 번갈아 걷느라 고리마다 두 글자만 벗기고 문자열을 복사해,
+      `\xa0\x01` 32만 쌍에 6.3초였다(4차 0.32초). 한 번에 걷는다.
+    """
+    trimmed = value.strip(_URL_EDGE)
+    if trimmed[:5].lower() != "data:" and _DATA_SCHEME.match(trimmed):
+        trimmed = trimmed.translate(_URL_DROPPED)
+    return trimmed
+
+
+_HEADER_JUNK = re.compile(r"[\s\x00-\x1f\x7f]+")
+_HEADER_EDGE = _URL_EDGE + "\x7f"
+
+
+def _canonical_header(prefix: str) -> str:
+    """data URL 머리를 해석기마다 같게 읽히는 꼴로 — 소문자 `data:` · `;base64,`, 공백 · 제어
+    문자 없이.
+
+    ★ 0.1.6 5차 재검토 — 가림은 `;\u00a0base64` · `;\x0bBASE64` 를 base64 로 읽고 그대로 보냈는데,
+      브라우저 · fetch 는 `;` 와 `base64` 사이에 공백(U+0020)만, urllib 은 `;base64` 만 받는다. 그런
+      URL 을 본문 그대로 읽는 상류는 base64 글자로만 쓴 평문(카드 · 전화 · AWS 키)을 보았다.
+    ★ 0.1.6 6차 — 매개변수 안의 공백까지 지워 `;filename="회의록 2024.txt"` 가 `"회의록2024.txt"` 로
+      바뀌어 나갔다. 매개변수 끝과 `=` 둘레만 걷는다.
+    """
+    parameters = prefix[5:-1].split(";")[:-1]
+    return "data:" + ";".join(_parameter(item) for item in parameters) + ";base64,"
+
+
+def _parameter(item: str) -> str:
+    name, equals, value = item.partition("=")
+    name = _HEADER_JUNK.sub("", name)
+    return name + equals + value.strip(_HEADER_EDGE) if equals else name
+
+
+def _plain_data_url(value: str) -> tuple[str, bytes] | None:
+    """base64 가 아닌 data URL(`data:text/plain,%EA%B3%A0…`)이면 (base64 data URL 로 바꾼 머리,
+    퍼센트 인코딩을 푼 본문 바이트). 아니면 None.
+
+    ★ 0.1.6 4차 — base64 data URL 만 풀어서, `encodeURIComponent` 로 적은 data URL 의 전자우편
+      (`%40`) · 카드 번호(`%20`)를 검사하지 못하고 그대로 보냈다. urllib · fetch 는 본문을 푼다.
+    """
+    if value[:5].lower() != "data:" or _data_url(value) is not None:
+        return None
+    comma = value.find(",")
+    if comma < 0:
+        return None
+    return value[:comma] + ";base64,", _percent_decoded(value[comma + 1 :])
+
+
+def _percent_decoded(body: str) -> bytes:
+    """퍼센트 인코딩을 푼 바이트. ★ 0.1.6 5차 재검토 — 짝 없는 서로게이트(JSON `\\ud800`)가 든
+    본문은 `unquote_to_bytes` 가 UTF-8 로 인코딩하다 오류를 내서 요청이 500 이 되었다."""
+    return urllib.parse.unquote_to_bytes(body.encode("utf-8", "surrogatepass"))
+
+
+def _node_view(text: str) -> str:
+    """Node 가 base64 로 읽는 글자 — 두 바이트 글자가 하나라도 있으면 글자마다 아래 바이트다.
+
+    ★ 0.1.6 4차 — Node 는 `U+202F` 를 `/`(0x2F), `U+0141` 을 `A`(0x41)로 읽는다. 가림은 앞의 것을
+      공백으로 지우고 뒤의 것을 base64 밖 글자로 버려, Node 상류가 푼 원문(전화 · 키)을 보지 못했다.
+    """
+    if max(text, default="\x00") <= "\xff":
+        return text
+    # JS 문자열의 코드 단위(UTF-16)마다다. ★ 0.1.6 5차 재검토 — 코드 포인트마다 아래 바이트를
+    # 써서, 보조 평면 글자(서로게이트 둘)의 높은 서로게이트가 내는 글자 하나를 놓쳤다(한 글자 밀려
+    # 풀었다).
+    return text.encode("utf-16-le", "surrogatepass")[0::2].decode("latin-1")
 
 
 @dataclass(slots=True)
@@ -247,27 +361,21 @@ class _EncodedText:
     def render(self) -> str:
         if not self.changed:
             return self.original
-        raw = self.text.encode(self.encoding)
+        # 깨진 바이트를 U+FFFD 로 읽은 글 — CP949 는 U+FFFD 가 없어 `?` 가 된다.
+        raw = self.text.encode(self.encoding, errors="replace")
         body = base64.urlsafe_b64encode(raw) if self.urlsafe else base64.b64encode(raw)
         return self.prefix + body.decode("ascii")
 
 
-def _decoded_text(raw: bytes) -> tuple[str, str] | None:
-    """텍스트로 읽히는가 — UTF-8 · BOM 붙은 UTF-16 · CP949, NUL 없이 거의 다 인쇄 가능한 글자."""
-    has_bom = raw[:2] in (b"\xff\xfe", b"\xfe\xff")
-    candidates = ("utf-16",) if has_bom else ("utf-8", "cp949")
-    for encoding in candidates:
-        try:
-            text = raw.decode(encoding)
-        except UnicodeDecodeError:
-            continue
-        printable = sum(c.isprintable() or c in "\r\n\t" for c in text)
-        if text and "\x00" not in text and printable >= 0.95 * len(text):
-            return text, encoding
-    return None
-
-
 _BASE64_ALPHABET = re.compile(r"[^A-Za-z0-9+/=_-]")
+# CPython 이 읽는 글자(`=` 포함) 밖 — 버린다. URL-safe 해석은 먼저 `-` · `_` 를 `+` · `/` 로 바꾼다.
+_NOT_BASE64 = re.compile(r"[^A-Za-z0-9+/=]")
+_URLSAFE_TO_STANDARD = str.maketrans("-_", "+/")
+_B64 = "[A-Za-z0-9+/]"
+# CPython 3.13 이하 — 네 글자 묶음을 채우는 패딩에서 멈춘다. 묶음의 1 · 2번째 자리 `=` 와
+# 3번째 자리의 `=` 하나(뒤에 글자가 오면)는 건너뛴다. 다 채운 묶음은 C 에서 한 번에 지나간다(선형).
+_LEGACY_QUADS = re.compile(f"(?>(?:=*+{_B64}=*+{_B64}=?{_B64}{_B64})*)")
+_LEGACY_STOP = re.compile(f"=*+({_B64})=*+({_B64})(?:==|=?({_B64})=)")
 
 
 def _base64_like(value: str) -> bool:
@@ -278,92 +386,288 @@ def _base64_like(value: str) -> bool:
     )
 
 
-def _lenient_b64decode(compact: str, *, data_url: bool) -> bytes | None:
-    """관대한 해석기(Python `b64decode` · Node `Buffer.from`)처럼 푼다.
-
-    base64 글자가 아닌 것은 버리고, 첫 패딩(`=`)에서 멈춘다 — ★ 재검토: 패딩을 지우고 이어 풀던 판은
-    조각을 이어 붙인 base64(`b64(c1)+b64(c2)`)에서 해석기가 보는 c1 을 놓쳤다. 맨 base64
-    자리(`file_data` 등)의 짧은 값은 평문으로 검사한다.
-    """
-    if not data_url and len(compact) <= _SHORT_PAYLOAD:
+def _b64(data: str) -> bytes | None:
+    """`=` 없는 base64 글자열(길이 % 4 가 1 이 아닌 것)을 푼다."""
+    if len(data) % 4 == 1:
         return None
-    filtered = _BASE64_ALPHABET.sub("", compact).replace("-", "+").replace("_", "/")
+    return base64.b64decode(data + "=" * (-len(data) % 4))
+
+
+def _node_b64decode(compact: str) -> bytes | None:
+    """Node `Buffer.from(…, "base64")` 처럼 푼다 — base64 글자가 아닌 것은 버리고, `-` · `_` 는
+    URL-safe 글자로 읽고, 첫 패딩(`=`)에서 멈춘다.
+
+    ★ 재검토 — 패딩을 지우고 이어 풀던 판은 조각을 이어 붙인 base64(`b64(c1)+b64(c2)`)에서 해석기가
+    보는 c1 을 놓쳤다.
+    """
+    filtered = _BASE64_ALPHABET.sub("", _node_view(compact)).translate(_URLSAFE_TO_STANDARD)
     body = filtered.split("=", 1)[0]
-    if len(body) % 4 == 1:
-        body = body[:-1]
-    try:
-        return base64.b64decode(body + "=" * (-len(body) % 4))
-    except ValueError:
-        return None
+    return _b64(body[:-1] if len(body) % 4 == 1 else body)
 
 
-def _classify_payload(
-    value: str, *, require_data_url: bool, budget: list[int] | None = None
-) -> str | _EncodedText | Extraction:
-    """`"plain"`(문자열로 검사) · `"binary"`(글을 꺼내지 못한 이진) · `_EncodedText`(푼 글을 검사해
-    가린다) · `Extraction`(문서에서 꺼낸 글 — 탐지에만 쓴다).
+def _python_b64decode(
+    compact: str, *, urlsafe: bool, legacy: bool, padded: bool = True
+) -> bytes | None:
+    """CPython 의 `b64decode`(`urlsafe=False`) · `urlsafe_b64decode`(`urlsafe=True`)가 푸는 바이트.
+    풀지 못하면(오류) None.
 
-    문서를 텍스트보다 먼저 본다 — ASCII 로만 된 PDF 를 텍스트로 보고 다시 인코딩하면 파일이 깨진다.
-    간접 객체가 없는 `%PDF-` 바이트는 문서가 아니라 텍스트다(`garim.attachments._container`).
-    `budget` 은 요청 하나에서 문서로부터 꺼낼 남은 [글자 수, 문서 수] 다.
+    - `legacy` — 3.13 이하: 네 글자 묶음을 채우는 패딩에서 멈추고 그 앞의 `=` 는 건너뛴다.
+    - 아니면 3.14 이후: `=` 를 다 건너뛰고, 남은 글자가 묶음을 채우지 못하면 끝의 `=` 로 채워야
+      한다. 3.15 의 `urlsafe_b64decode` 는 끝의 `=` 도 요구하지 않는다(`padded=False`).
 
-    ★ 최종 검토 — 읽지 못한 PDF 의 바이트가 텍스트로 읽히면 그 텍스트를 대신 검사했는데, `[docs]`
-      없이 받은 ASCII85 · Flate PDF 는 순수 ASCII 라 "검사함 → 허용" 으로 나갔다. 이제 진짜 PDF 는
-      읽지 못하면 `attachments.unreadable` 을 따른다. 또 엄격한 base64 해석에 실패하면 평문으로
-      봐서, 문자 하나를 끼운 data URL(관대한 해석기는 원본을 푼다)이 첨부로 세지지 않았다.
+    ASCII 가 아닌 글자가 있으면 CPython 은 풀지 않는다. ★ 0.1.6 3차 재검토 — 3.14 를 "`=` 마다
+    새로 푼다" 로 잘못 흉내 내서, `T[:2] + "==" + T[2:]` 을 3.14 상류는 원문으로 풀고 가림은
+    탐지하지 못했다. 3.11~3.15 실제 해석기와 무작위 9,000개를 맞춰 보았다.
     """
-    match = _DATA_URL.fullmatch(value.strip())
-    if match is not None:
-        prefix, body = match.group("prefix"), match.group("body")
-    elif require_data_url:
-        return "plain"  # `image_url.url` 의 http(s) 주소
-    else:
-        prefix, body = "", value
-    compact = re.sub(r"\s+", "", body)
-    urlsafe = "-" in compact or "_" in compact
+    if not compact.isascii():
+        return None
+    kept = _NOT_BASE64.sub("", compact.translate(_URLSAFE_TO_STANDARD) if urlsafe else compact)
+    if legacy:
+        quads = _LEGACY_QUADS.match(kept)
+        position = quads.end() if quads is not None else 0
+        body = kept[:position].replace("=", "")
+        stop = _LEGACY_STOP.match(kept, position)
+        if stop is not None:
+            return _b64(body + "".join(group for group in stop.groups() if group))
+        if kept[position:].strip("="):
+            return None  # 덜 찬 묶음이 패딩 없이 끝났다
+        return _b64(body)
+    body = kept.replace("=", "")
+    missing = -len(body) % 4
+    if len(body) % 4 == 1:
+        return None
+    if missing and padded and len(kept) - len(kept.rstrip("=")) < missing:
+        return None
+    return _b64(body)
+
+
+def _strict_b64decode(compact: str, urlsafe: bool) -> bytes | None:
+    """정규 base64(줄바꿈 · 빠진 패딩 · URL-safe 글자만 허용)면 푼 바이트."""
     try:
-        raw = base64.b64decode(
+        return base64.b64decode(
             compact + "=" * (-len(compact) % 4),
             altchars=b"-_" if urlsafe else None,
             validate=True,
         )
     except ValueError:
-        raw = _lenient_b64decode(compact, data_url=match is not None)
-        if raw is None:
-            return "plain"
-        lenient = True
-    else:
-        lenient = False
-    if not raw:
-        return "plain"
-    if budget is not None and budget[1] <= 0:
+        return None
+
+
+def _base64_readings(compact: str) -> list[bytes]:
+    """해석기마다 풀어 내는 바이트 — 정규 해석, CPython 3.13 이하 · 3.14 · 3.15 의 `b64decode` ·
+    `urlsafe_b64decode`, Node.
+
+    빈 결과와 중복은 뺀다. 정규 base64 는 어느 해석기로 풀어도 같아 하나만 남는다. 가림이 도는
+    파이썬의 `base64` 를 부르지 않고 흉내 낸다 — 상류는 다른 버전일 수 있다.
+
+    ★ 0.1.6 재검토 — 가림은 Node 처럼 첫 `=` 에서 멈추고 `-` 를 URL-safe 글자로 읽었는데, CPython 의
+      기본 `b64decode` 는 네 글자 묶음 앞의 `=` 를 건너뛰고 `-` · `_` 를 버린다. `"QUJD=" +
+      b64(원문)` · `"=" + b64(원문)` · `"QUJD-" + b64(원문)` 은 가림에게 `ABC` · 빈 값 · 이진이었고
+      Python 상류에게는 원문이었다 — 기본 정책에서 allow 로 나갔다.
+    """
+    urlsafe = "-" in compact or "_" in compact
+    candidates = [
+        _strict_b64decode(compact, urlsafe),
+        _python_b64decode(compact, urlsafe=False, legacy=True),
+        _python_b64decode(compact, urlsafe=False, legacy=False),
+        _python_b64decode(compact, urlsafe=True, legacy=True),
+        _python_b64decode(compact, urlsafe=True, legacy=False),
+        _python_b64decode(compact, urlsafe=True, legacy=False, padded=False),
+        _node_b64decode(compact),
+    ]
+    readings: list[bytes] = []
+    for raw in candidates:
+        if raw and raw not in readings:
+            readings.append(raw)
+    return readings
+
+
+def _document(raw: bytes, budget: list[int] | None) -> Extraction | None:
+    """문서면 꺼낸 글(또는 읽지 못한 사유). `budget` 은 요청 하나의 남은 [글자 수, 문서 수] 다."""
+    if budget is None:
+        return extract_document(raw)
+    if budget[1] <= 0:
+        # ★ 0.1.6 2차 재검토 — 문서 16개를 다 쓴 뒤의 머리 없는 PDF 를 문서로 세지 않아 그대로
+        #   나갔다(`document_kind` 가 후보를 보지 않았다).
         kind = document_kind(raw)
-        if kind is not None:
-            return Extraction(kind, None, "too_many")
-        document = None
-    elif budget is not None:
-        document = extract_document(raw, max_chars=max(budget[0], 0) + 1)
-    else:
-        document = extract_document(raw)
+        return Extraction(kind, None, "too_many") if kind is not None else None
+    document = extract_document(raw, max_chars=max(budget[0], 0) + 1)
     if document is not None:
-        if budget is not None:
-            budget[1] -= 1
-            if document.text is not None:
-                budget[0] -= len(document.text)
-        return document
-    if lenient and not _base64_like(body):
-        # 공백이 있거나 base64 글자가 적은 값은 문서가 아니면 평문이다 — ★ 재검토: base64 가 아닌
-        # 평문 본문의 data URL 이 이진 첨부로 세져 검사 없이 나갔다.
-        return "plain"
-    decoded = _decoded_text(raw)
+        budget[1] -= 1
+        if document.text is not None:
+            budget[0] -= len(document.text)
+    elif pdf_candidate(raw):
+        budget[1] -= 1  # PDF 인지 확인하느라 자식 프로세스를 띄웠다
+    return document
+
+
+def _other_readings(readings: list[bytes], budget: list[int] | None) -> list[Extraction]:
+    """보내는 값을 다른 해석기가 다르게 풀 때, 그 해석에서 꺼낸 글 — 가릴 수 없으므로 탐지에만 쓴다.
+
+    문서 첨부와 같은 길이다 — 가려야 할 값이 나오면 `attachments.unmaskable` 을, 읽지 못한 문서면
+    `attachments.unreadable` 을 따른다. 글도 문서도 아닌 해석(이진)은 버린다.
+    """
+    found: list[Extraction] = []
+    for raw in readings:
+        document = _document(raw, budget)
+        if document is not None:
+            found.append(document)
+            continue
+        decoded, views = text_views(raw)
+        for text in [decoded[0], *views] if decoded is not None else views:
+            found.append(Extraction("base64", text))
+    return found
+
+
+_Kind = str | _EncodedText | Extraction
+_SEPARATED = re.compile(r"[\s.,]")
+# 맨 base64 자리에 흔히 오는 그림 · 소리 · 영상 · 문서 · 압축 · 이진 형식의 서명.
+_MEDIA_SIGNATURES = (
+    b"\x89PNG\r\n\x1a\n",
+    b"\xff\xd8\xff",
+    b"GIF87a",
+    b"GIF89a",
+    b"RIFF",
+    b"FORM",
+    b"ID3",
+    b"OggS",
+    b"fLaC",
+    b"\x1aE\xdf\xa3",
+    b"II*\x00",
+    b"MM\x00*",
+    b"caff",
+    b"%PDF-",
+    b"PK\x03\x04",
+    b"#!AMR",
+    # ★ 0.1.6 7차 — 서명 목록 밖의 이진(아래)을 URL-safe · 패딩 없는 base64 로 보내면 쓰인 그대로
+    #   검사해 글자 상한(`input_truncated`)에 걸려 막혔다(5차본은 보냈다).
+    b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1",  # OLE(HWP · DOC · XLS · PPT · MSG)
+    b"\x1f\x8b\x08",  # gzip
+    b"7z\xbc\xaf\x27\x1c",
+    b"BZh",
+    b"\xfd7zXZ\x00",
+    b"\x28\xb5\x2f\xfd",  # zstd
+    b"8BPS",  # Photoshop
+    b"\x00\x00\x01\x00",  # ICO
+    b"icns",
+    b"\x00asm",
+)
+
+
+def _known_media(data: bytes) -> bool:
+    """그림 · 소리 · 영상 · 문서 · 압축 · 이진 형식의 서명으로 시작하는가(MP3 프레임 · MP4 `ftyp` ·
+    머리의 크기가 맞는 BMP 포함).
+
+    서명만 본다 — 서명을 앞에 붙여 짜 맞춘 base64 글은 놓친다(README 알려진 한계, DESIGN §7.7 F3).
+    """
+    return (
+        data.startswith(_MEDIA_SIGNATURES)
+        or data[4:8] == b"ftyp"
+        or (len(data) > 1 and data[0] == 0xFF and data[1] & 0xE0 == 0xE0)
+        or (data[:2] == b"BM" and int.from_bytes(data[2:6], "little") == len(data))
+    )
+
+
+def _classify_payload(
+    value: str, *, require_data_url: bool, budget: list[int] | None = None
+) -> tuple[_Kind, list[Extraction], str | None]:
+    """(분류, 탐지에만 쓸 다른 해석의 글, 대신 보낼 값). 분류는 `"plain"`(문자열로 검사) ·
+    `"binary"`(글을 꺼내지 못한 이진) · `_EncodedText`(푼 글을 검사해 가린다) ·
+    `Extraction`(문서에서 꺼낸 글 — 탐지에만 쓴다).
+
+    문서를 텍스트보다 먼저 본다 — ASCII 로만 된 PDF 를 텍스트로 보고 다시 인코딩하면 파일이 깨진다.
+    `budget` 은 요청 하나에서 문서로부터 꺼낼 남은 [글자 수, 문서 수] 다.
+
+    ★ 0.1.6 2차 재검토 — 해석기마다 다르게 푸는 base64 를 그대로 보내고 다른 해석을 탐지로 쫓았는데,
+      해석기는 버전마다 바뀐다(CPython 3.14 는 `=` 를 건너뛰고 이어 푼다). 이제 정규 base64 가
+      아니면 가림이 검사한 바이트를 정규 base64 로 다시 인코딩해 보낸다 — 상류가 무엇으로 풀든
+      가림이 본 그대로다. URL-safe 글자 · 빠진 패딩 · 퍼센트 인코딩도 표준으로 고친다. 평문으로
+      검사하는 맨 자리 값만 그대로 보내므로 그때만 다른 해석을 탐지한다.
+    """
+    trimmed = _url_trimmed(value)
+    match = _data_url(trimmed)
+    # 스킴의 탭 · 줄바꿈을 지웠으면 지운 꼴로 보낸다(6차).
+    rewritten = trimmed[:5].lower() == "data:" and value.strip(_URL_EDGE)[:5].lower() != "data:"
+    plain = _plain_data_url(trimmed)
+    if plain is not None:
+        # 퍼센트 인코딩한 본문 — base64 data URL 로 바꿔 보낸다(가림이 검사한 바이트 그대로).
+        match = (plain[0], base64.b64encode(plain[1]).decode("ascii"))
+        rewritten = True
+    if match is not None:
+        prefix, body = match
+        if "%" in body:
+            # ★ 0.1.6 3차 재검토 — 브라우저 · fetch 는 data URL 본문의 퍼센트 인코딩(`%3D`)을 먼저
+            #   푼다. 가림은 `%` 를 base64 밖 글자로 버리고 남은 글자를 풀어, 원문을 깨뜨려 보냈다.
+            body = _percent_decoded(body).decode("latin-1")
+            rewritten = True
+        if _canonical_header(prefix) != prefix:
+            prefix, rewritten = _canonical_header(prefix), True
+    elif require_data_url:
+        return "plain", [], None  # `image_url.url` 의 http(s) 주소
+    else:
+        prefix, body = "", value
+    # ASCII 공백만 지운다 — 해석기가 건너뛰는 것이다. ★ 0.1.6 4차: `\s` 로 U+202F 까지 지워서, Node
+    # 가 `/` 로 읽는 그 글자를 빼고 푼 바이트를 "정규 base64" 로 보아 원본을 그대로 보냈다.
+    compact = re.sub(r"[\t\n\f\r ]+", "", body)
+    if match is None and (len(compact) <= _SHORT_PAYLOAD or not _base64_like(body)):
+        # 맨 base64 자리(`file_data` 등)의 짧은 값 · 평문은 문자열로 검사하고 그대로 보낸다 — 풀어서
+        # 그 자리를 바꾸면 평문(`hong@example.test`)이 검사되지 않는다. 상류가 이 값을 base64 로 풀
+        # 수도 있으므로 해석마다 탐지한다. ★ 재검토: 공백을 지우면 글자 · 숫자 · `-` 만 남는 영어
+        # 문장이 URL-safe base64 로 풀려 이진이 되고 전화번호가 그대로 나갔다. ★ 0.1.6 3차 재검토:
+        # 정규 base64 로 풀리는 짧은 값을 풀어 다시 인코딩해서, `ghp_…` · `sk-proj-…` 가 `ghp/…` ·
+        # `sk+proj…` 로 바뀌어 검사되지 않고 나갔고, CP949 "글" 로 풀리는 카드 번호(16자리 중
+        # 1.9%)는 원문을 검사하지 않았다.
+        return "plain", _other_readings(_base64_readings(compact), budget), None
+    urlsafe = "-" in compact or "_" in compact
+    strict = _strict_b64decode(compact, urlsafe)
+    others: list[Extraction] = []
+    if strict is not None:
+        raw = strict
+    else:
+        # ★ 최종 검토 — 문자 하나를 끼운 data URL 을 평문으로 봐서 관대한 해석기가 푸는 원본이
+        #   첨부로 세지지 않았다. 해석 하나(정규 → CPython → Node 순)를 골라 검사하고 그것을 보낸다.
+        readings = _base64_readings(compact)
+        raw = readings[0] if readings else b""
+    # 어느 해석기로 풀어도 같은 바이트인 값(표준 글자 · 맞는 패딩, 줄바꿈은 상관없다)만 그대로 둔다.
+    canonical = (
+        None
+        if strict is not None and not urlsafe and len(compact) % 4 == 0 and not rewritten
+        else prefix + base64.b64encode(raw).decode("ascii")
+    )
+    if (
+        match is None
+        and canonical is not None
+        and (_SEPARATED.search(value) or not _known_media(raw))
+    ):
+        # 다시 쓰는 긴 맨 값은 평문(`.` 이 든 JWT, 줄마다 `ghp_…` 토큰)일 수도 있다 — 쓰인 그대로를
+        # 탐지에만 쓴다. ★ 0.1.6 4차: URL-safe 로 풀리는 토큰 목록은 정규 해석이 있어 이 검사를
+        # 건너뛰었고, `ghp/…` 로 바뀌어 검사 없이 나갔다. ★ 5차 재검토: 패딩을 뺀 URL-safe 오디오 ·
+        # 그림까지 보아서, 큰 값은 글자 상한(`input_truncated`)에 걸리고 무작위 글자 속 `hf_…` 가
+        # 토큰으로 잡혀 막혔다. ★ 6차: 그래서 나눔 글자(공백 · `.` · `,`)가 있을 때만 보았더니
+        # `/` 로 이은 전화 목록이 `010+1000+5000/…` 로 거의 그대로 다시 써져 나갔다. 이제 그림 ·
+        # 소리 · 문서 서명으로 시작하는 값만 건너뛴다.
+        others.append(Extraction("base64", value))
+    if match is not None:
+        # 머리(MIME 형식 · 매개변수 `;name=hong@example.test`)도 상류로 간다 — 탐지에만 쓴다(5차
+        # 재검토). ★ 7차: `type/subtype` 모양이면 건너뛰어서 `data:tel/010-1234-5678;base64,` 가
+        # 나갔다. 머리는 짧다 — 늘 검사한다.
+        others.append(Extraction("data_url", prefix))
+    if not raw:
+        return "plain", others, canonical
+    document = _document(raw, budget)
+    if document is not None:
+        return document, others, canonical
+    # 탐지에만 쓸 다른 보기 — UTF-16 으로 읽은 바이트 속의 ASCII 덩어리, 가림이 모르는 인코딩의
+    # 글(Shift_JIS · CP1251)의 ASCII 부분(`text_views`).
+    decoded, views = text_views(raw)
+    others.extend(Extraction("text", view) for view in views)
     if decoded is not None:
-        return _EncodedText(value, prefix, decoded[0], decoded[1], urlsafe)
-    if not _base64_like(body):
-        # base64 본문에는 공백이 없다(줄바꿈만). ★ 재검토: 공백을 지우면 글자 · 숫자 · `-` 만 남는
-        # 영어 문장이 URL-safe base64 로 풀려 이진이 되고, 전화번호가 그대로 나갔다. 공백으로 나눈
-        # base64 문서는 위에서 이미 문서로 읽었다.
-        return "plain"
-    return "binary"
+        # ★ 최종 검토 — 읽지 못한 PDF 의 바이트가 텍스트로 읽히면 그 텍스트를 대신 검사했는데,
+        #   `[docs]` 없이 받은 ASCII85 · Flate PDF 는 순수 ASCII 라 "검사함 → 허용" 으로 나갔다.
+        #   그래서 문서를 먼저 본다(`_document` 가 PDF 를 언급할 뿐인 텍스트는 문서로 보지 않는다).
+        encoded = _EncodedText(canonical or value, prefix, decoded[0], decoded[1], False)
+        return encoded, others, None
+    return "binary", others, canonical
 
 
 # 메시지의 프로토콜 키 — 이 키 이름은 검사하지 않는다.
@@ -534,7 +838,11 @@ def _prepare_part(
     hidden: list[tuple[str | None, str]] = []
     for container, key, outer, url_slot in slots:
         value = container[key]
-        kind = _classify_payload(value, require_data_url=url_slot, budget=budget)
+        kind, others, canonical = _classify_payload(value, require_data_url=url_slot, budget=budget)
+        if canonical is not None:
+            container[key] = value = canonical  # 가림이 검사한 바이트 그대로를 보낸다
+        for item in others:
+            attachments.append(_Attachment(message, origin, item.kind, item.text, item.reason))
         if isinstance(kind, _EncodedText):
             container[key] = kind
         elif isinstance(kind, Extraction):
@@ -544,7 +852,10 @@ def _prepare_part(
             if len(value) > _SHORT_PAYLOAD:
                 attachments.append(_Attachment(message, origin, outer or key, None, "binary"))
                 hidden.append((outer, key))
-        elif url_slot and value.lower().startswith(("http://", "https://")):
+        elif url_slot and value.strip():
+            # data URL 이 아닌 주소는 다 원격이다. ★ 0.1.6 5차 재검토 — `http(s)://` 로 시작하는
+            # 것만 세어서, URL 파서가 원격으로 읽는 `\x01https://…` · `ht\ttps://…` ·
+            # `https:img…` 는 엄격 프로필에서도 경고 없이 나갔다.
             attachments.append(_Attachment(message, origin, outer or key, None, "remote"))
     view = dict(part)  # 텍스트 첨부가 `_EncodedText` 로 바뀐 뒤에 만든다
     for outer, key in hidden:
@@ -753,6 +1064,27 @@ def _blocked_body(
     }
 
 
+def _read_bounded(response: Any, timeout: float) -> bytes:
+    """상류 응답 본문을 상한(`MAX_UPSTREAM_BYTES`)과 기한(헤더를 받은 뒤 `timeout` 초) 안에서
+    읽는다.
+
+    소켓 제한은 읽기 한 번마다라, 바이트를 조금씩 흘리는 상류는 요청을 끝없이 붙잡을 수 있었다.
+    """
+    deadline = time.monotonic() + timeout
+    chunks: list[bytes] = []
+    size = 0
+    while True:
+        if time.monotonic() > deadline:
+            raise ProxyError(504, "upstream response took too long")
+        chunk = response.read1(65536)
+        if not chunk:
+            return b"".join(chunks)
+        size += len(chunk)
+        if size > MAX_UPSTREAM_BYTES:
+            raise ProxyError(502, "upstream response is too large")
+        chunks.append(chunk)
+
+
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, *args: Any, **kwargs: Any) -> None:
         return None
@@ -780,13 +1112,18 @@ class ProxyService:
 
             l1_backend = OnnxL1Backend(config.l1_model_dir, model_filename=config.l1_model_file)
 
+        # ★ 0.1.6 재검토 — 요청마다 정책 YAML 을 다시 읽어서, 도는 중에 파일을 고치면 검증 없이 바로
+        #   반영되고 잘못 고치면 모든 요청이 500 이 됐다. 시작할 때 한 번 읽고 검증한다(잘못된
+        #   정책이면 뜨지 않는다). 바꾸려면 프록시를 다시 띄운다.
+        policy = load_policy(config.policy_path)
+        # Unlike the library API, the proxy parsed the protocol-level role itself.
+        # This is the one place where DESIGN §2.5b allows origin trust.
+        policy.origin_policy.trust_declared = True
+
         def trusted_inspector() -> Inspector:
-            policy = load_policy(config.policy_path)
-            # Unlike the library API, the proxy parsed the protocol-level role itself.
-            # This is the one place where DESIGN §2.5b allows origin trust.
-            policy.origin_policy.trust_declared = True
             return Inspector(policy, l1_backend=l1_backend, l2_backend=l2_backend)
 
+        trusted_inspector()  # chunk_size 와 L1 max_length 같은 조합 오류도 시작할 때 낸다
         self._inspector_factory = trusted_inspector
         self._sender = sender or self._send_upstream
 
@@ -805,7 +1142,7 @@ class ProxyService:
         )
         try:
             with opener.open(request, timeout=self.config.timeout_seconds) as response:
-                return json.loads(response.read().decode("utf-8"))
+                return json.loads(_read_bounded(response, self.config.timeout_seconds))
         except urllib.error.HTTPError as exc:
             if not 400 <= exc.code < 600:
                 raise ProxyError(
@@ -822,6 +1159,8 @@ class ProxyService:
             raise ProxyError(exc.code, "upstream rejected the request", detail) from exc
         except OSError as exc:
             raise ProxyError(502, f"upstream is unreachable: {exc}") from exc
+        except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
+            raise ProxyError(502, "upstream returned a body that is not JSON") from exc
 
     def handle_chat_completions(
         self, payload: dict[str, Any], headers: dict[str, str]
@@ -845,12 +1184,16 @@ class ProxyService:
             raise ProxyError(400, "request is nested too deeply") from exc
         # 두 검사가 볼트를 나눠 쓴다 — 본문 · 필드에 있는 `<PHONE_1>` 같은 글자를 어느 검사보다
         # 먼저 피한다. ★ 전수 검토: 필드 쪽만 미리 피해서, 본문의 `<PHONE_1>` 과 필드 번호의
-        # 토큰이 같아졌다.
+        # 토큰이 같아졌다. ★ 0.1.6 재검토: 문서에서 꺼낸 글도 상류가 읽는다 — 문서의 `<PHONE_1>` 을
+        # 피하지 않아서, 상류가 그 글자를 인용하면 본문의 실제 번호로 복원됐다.
         for segment in segments:
             inspector.vault.reserve_literals(segment.text)
         for _, group in groups:
             for leaf in group:
                 inspector.vault.reserve_literals(leaf.text)
+        for item in attachments:
+            if item.text:
+                inspector.vault.reserve_literals(item.text)
         result = inspector.check(segments, mode=self.config.mode)
         # 본문 밖 필드는 따로 검사한다 — 큰 `tools` 정의가 본문과 `max_input_chars` 를 나눠
         # 쓰면 PII 하나 없는 에이전트 요청이 `input_truncated` 로 차단됐다. 같은 Inspector 라
@@ -907,8 +1250,11 @@ class ProxyService:
                 )
             verdicts.append(document_verdict)
         unreadable = [i for i in attachments if i.text is None and i.reason in UNREADABLE_REASONS]
+        # 글이 있어도 사유가 있으면 일부를 검사하지 못했다(글이 없는 PDF 의 바깥 글만 읽은 것).
         uninspected = [
-            i for i in attachments if i.text is None and i.reason not in UNREADABLE_REASONS
+            i
+            for i in attachments
+            if (i.text is None or i.reason is not None) and i.reason not in UNREADABLE_REASONS
         ]
         for items, setting, reason in (
             (unreadable, attachment_policy.unreadable, "attachment_unreadable"),
@@ -1130,12 +1476,62 @@ def _restore_arguments(arguments: str, vault: Any) -> tuple[str, bool]:
     return json.dumps(restored, ensure_ascii=False), missing
 
 
+_LONE_SURROGATE = re.compile("[\ud800-\udfff]")
+# 브라우저가 보낸 요청은 이 출처에서 온 것만 받는다 — 루프백 웹 페이지(`*.localhost` 포함), 그리고
+# 웹 사이트가 가질 수 없는 앱 출처(확장 · 웹뷰 · 데스크톱 앱 스킴). `null`(샌드박스 iframe ·
+# `file://`)은 아무 사이트나 만들 수 있으므로 받지 않는다.
+# ★ 0.1.6 2차 재검토 — 루프백만 받아서 Electron · Tauri · 브라우저 확장 · VS Code 웹뷰 · `0.0.0.0`
+#   으로 연 로컬 웹 UI 가 403 이었다.
+_LOOPBACK_ORIGIN = re.compile(
+    r"https?://(?:(?:[a-z0-9-]+\.)*localhost|127(?:\.\d{1,3}){3}|\[::1\]|0\.0\.0\.0)"
+    r"(?::\d{1,5})?/?",
+    re.I,
+)
+_APP_ORIGIN = re.compile(r"(?!https?://)[a-z][a-z0-9+.-]*://\S+", re.I)
+
+
+def _local_origin(origin: str) -> bool:
+    origin = origin.strip()
+    return bool(_LOOPBACK_ORIGIN.fullmatch(origin) or _APP_ORIGIN.fullmatch(origin))
+
+
+def _utf8(text: str) -> bytes:
+    """JSON 텍스트를 UTF-8 로. 짝 없는 서로게이트는 JSON 이스케이프(`\\ud800`)로 되돌린다.
+
+    ★ 0.1.6 재검토 — 상류 응답의 `"\\ud800"` 를 `json.loads` 가 짝 없는 서로게이트로 풀고, 앱에
+      돌려줄 때 `encode("utf-8")` 이 터져 응답 없이 연결이 끊겼다. 서로게이트는 JSON 문자열 안에만
+      있으므로 이스케이프로 되돌리면 상류가 보낸 것과 같은 JSON 이다.
+    """
+    try:
+        return text.encode("utf-8")
+    except UnicodeEncodeError:
+        return _LONE_SURROGATE.sub(lambda m: f"\\u{ord(m.group()):04x}", text).encode("utf-8")
+
+
 class _Handler(BaseHTTPRequestHandler):
     service: ProxyService
     protocol_version = "HTTP/1.1"
     # 본문을 보내지 않고 붙잡고 있는 연결이 스레드를 계속 묶어 두지 못하게 한다. 상류를
     # 기다리는 동안에는 이 소켓을 읽지 않으므로 `--upstream-timeout` 과는 무관하다.
     timeout = 60
+
+    def handle_one_request(self) -> None:
+        # 헤더까지의 시간은 소켓 읽기마다가 아니라 요청 하나에 건다 — 넘기면 연결을 닫는다.
+        timer = threading.Timer(HEADER_DEADLINE_SECONDS, self._expire)
+        timer.daemon = True
+        self._header_timer = timer
+        self._expired = False
+        timer.start()
+        try:
+            super().handle_one_request()
+        finally:
+            timer.cancel()
+
+    def _expire(self) -> None:
+        self._expired = True  # 끊긴 뒤 읽힌 반쪽 헤더로 요청을 처리하지 않는다
+        self.close_connection = True
+        with contextlib.suppress(OSError):
+            self.connection.shutdown(socket.SHUT_RDWR)
 
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
         """★ 프롬프트 원문이 접근 로그로 새지 않게 기본 로깅을 끈다(§3.2)."""
@@ -1147,7 +1543,7 @@ class _Handler(BaseHTTPRequestHandler):
             self.send_header(key, value.encode("ascii", "backslashreplace").decode("ascii"))
 
     def _reply_sse(self, body: str, headers: dict[str, str]) -> None:
-        encoded = body.encode("utf-8")
+        encoded = _utf8(body)
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
         self.send_header("Cache-Control", "no-cache")
@@ -1157,7 +1553,7 @@ class _Handler(BaseHTTPRequestHandler):
         self.wfile.write(encoded)
 
     def _reply(self, status: int, body: dict[str, Any], headers: dict[str, str]) -> None:
-        encoded = json.dumps(body, ensure_ascii=False).encode("utf-8")
+        encoded = _utf8(json.dumps(body, ensure_ascii=False))
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(encoded)))
@@ -1176,9 +1572,34 @@ class _Handler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler contract
         self._refuse_unread(404, "garim proxy serves POST /v1/chat/completions only")
 
+    def _read_body(self, length: int) -> bytes | None:
+        """본문을 `BODY_DEADLINE_SECONDS` 안에 다 받는다. 못 받으면 None."""
+        deadline = time.monotonic() + BODY_DEADLINE_SECONDS
+        chunks: list[bytes] = []
+        remaining = length
+        while remaining > 0:
+            if time.monotonic() > deadline:
+                return None
+            chunk = self.rfile.read1(min(remaining, 65536))
+            if not chunk:
+                return None
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        return b"".join(chunks)
+
     def do_POST(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler contract
+        self._header_timer.cancel()  # 헤더를 다 받았다 — 본문은 `BODY_DEADLINE_SECONDS` 를 따른다
+        if self._expired:
+            return
         if self.path.rstrip("/") not in {"/v1/chat/completions", "/chat/completions"}:
             self._refuse_unread(404, "garim proxy serves POST /v1/chat/completions only")
+            return
+        origin = self.headers.get("Origin")
+        if origin is not None and not _local_origin(origin):
+            # ★ 0.1.6 재검토 — 사용자가 연 웹 페이지가 루프백 프록시로 요청을 보내거나(CSRF), DNS
+            #   리바인딩으로 응답까지 읽을 수 있었다. 브라우저는 POST 에 늘 `Origin` 을 붙이고 SDK ·
+            #   curl 은 붙이지 않는다. 루프백 출처(로컬 웹 UI)만 받는다.
+            self._refuse_unread(403, "requests from a browser page on another origin are refused")
             return
         try:
             length = int(self.headers.get("Content-Length") or 0)
@@ -1188,8 +1609,13 @@ class _Handler(BaseHTTPRequestHandler):
         if length <= 0 or length > MAX_BODY_BYTES:
             self._refuse_unread(413, "request body is missing or too large")
             return
+        raw = self._read_body(length)
+        if raw is None:
+            self.close_connection = True
+            self._reply(408, {"error": {"message": "request body did not arrive in time"}}, {})
+            return
         try:
-            payload = json.loads(self.rfile.read(length).decode("utf-8"))
+            payload = json.loads(raw.decode("utf-8"))
         except (ValueError, RecursionError):
             # UnicodeDecodeError · JSONDecodeError · 4,300자리 넘는 정수(ValueError) · 깊은 중첩.
             # ★ 전수 검토 — 뒤의 둘은 응답 없이 연결이 끊겼다.
@@ -1238,9 +1664,46 @@ def build_server(
     service = ProxyService(config, l1_backend=l1_backend, l2_backend=l2_backend)
     handler = type("GarimProxyHandler", (_Handler,), {"service": service})
     # ★ 전수 검토 — `::1` 을 루프백으로 받으면서 IPv4 전용 서버로 열어 시작하지 못했다.
-    server_class = _IPv6Server if ":" in host else ThreadingHTTPServer
+    server_class = _IPv6Server if ":" in host else _Server
     return server_class((host, port), handler)
 
 
-class _IPv6Server(ThreadingHTTPServer):
+_BUSY = (
+    b"HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\n"
+    b"Connection: close\r\nContent-Length: 52\r\n\r\n"
+    b'{"error": {"message": "garim proxy is at capacity"}}'
+)
+
+
+class _Server(ThreadingHTTPServer):
+    """연결마다 스레드 하나 — 동시에 `MAX_CONNECTIONS` 개까지. 넘치면 503 을 쓰고 닫는다."""
+
+    daemon_threads = True
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        self._slots = threading.BoundedSemaphore(MAX_CONNECTIONS)
+        super().__init__(*args, **kwargs)
+
+    def process_request(self, request: Any, client_address: Any) -> None:
+        if not self._slots.acquire(blocking=False):
+            try:
+                request.sendall(_BUSY)
+            except OSError:
+                pass
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self._slots.release()
+            raise
+
+    def process_request_thread(self, request: Any, client_address: Any) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._slots.release()
+
+
+class _IPv6Server(_Server):
     address_family = socket.AF_INET6

@@ -1,4 +1,11 @@
-"""Validated policy schema. Invalid custom policy files fail closed at startup."""
+"""Validated policy schema. Invalid custom policy files fail closed at startup.
+
+★ 0.1.6 재검토 — 값의 범위와 코드 이름을 보지 않았다. `thresholds.l0: 5` 는 L0 를 통째로 꺼서 전화 ·
+  이메일이 allow 로 나갔고, 오타 난 코드 키(`L-SEC-1: allow`)는 조용히 무시됐고,
+  `content_type_policy` 를 일부만 적으면 나머지 타입의 기본값이 사라졌다. 이제 확률 임계는 [0, 1],
+  델타는 [-1, 1], 코드 키 · 억제 목록은 알려진 코드(내장 + 사용자 패턴)만 받고, 타입별 정책은 기본값
+  위에 필드 단위로 얹는다.
+"""
 
 from __future__ import annotations
 
@@ -10,10 +17,15 @@ from typing import Literal
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from garim.policy.codes import BUILTIN_CODES, SEVERITY, builtin_mode
+
 Mode = Literal["allow", "mask", "warn", "block"]
 
 
 class Defaults(BaseModel):
+    """`verdict` 는 목록에 없는 코드의 판정이다 — 내장 코드는 모두 기본 판정이 있어 지금은 쓰이지
+    않는다."""
+
     model_config = ConfigDict(extra="forbid")
     verdict: Mode = "mask"
 
@@ -33,11 +45,14 @@ class RuleSwitches(BaseModel):
         return value
 
 
+CONTENT_TYPES = frozenset({"prose", "code", "structured", "log", "unknown"})
+
+
 class ContentPolicy(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    pii_threshold_delta: float = 0.0
-    secret_threshold_delta: float = 0.0
-    attack_threshold_delta: float = 0.0
+    pii_threshold_delta: float = Field(0.0, ge=-1.0, le=1.0)
+    secret_threshold_delta: float = Field(0.0, ge=-1.0, le=1.0)
+    attack_threshold_delta: float = Field(0.0, ge=-1.0, le=1.0)
     identifier_allowlist: list[str] = Field(default_factory=list)
     key_exclude: bool = False
     suppress: list[str] = Field(default_factory=list)
@@ -67,15 +82,24 @@ def _default_content_policies() -> dict[str, ContentPolicy]:
 
 class Thresholds(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    l1_pii: float = 0.5
-    l1_atk: float = 0.5
-    l0: float = 0.5
+    l1_pii: float = Field(0.5, ge=0.0, le=1.0)
+    l1_atk: float = Field(0.5, ge=0.0, le=1.0)
+    l0: float = Field(0.5, ge=0.0, le=1.0)
+    # L2 로 올릴 L1 확률 구간 — 예약된 설정이다. 지금 L2 는 thorough 에서 모든 청크를 본다(§3.6).
     l2_escalate: tuple[float, float] = (0.4, 0.6)
     # ★ 보조 헤드 임계 — 초판은 pipeline.py 에 0.5 로 하드코딩돼 있어
     #   l1_atk 를 조정해도 이 경로가 움직이지 않았다. §6.2 6단계의
     #   캘리브레이션 대상이므로 정책에서 와야 한다.
-    romanized_evasion: float = 0.5
-    honorific_social_engineering: float = 0.5
+    romanized_evasion: float = Field(0.5, ge=0.0, le=1.0)
+    honorific_social_engineering: float = Field(0.5, ge=0.0, le=1.0)
+
+    @field_validator("l2_escalate")
+    @classmethod
+    def validate_band(cls, value: tuple[float, float]) -> tuple[float, float]:
+        low, high = value
+        if not 0.0 <= low <= high <= 1.0:
+            raise ValueError("l2_escalate must be [low, high] with 0 <= low <= high <= 1")
+        return value
 
 
 class Limits(BaseModel):
@@ -152,7 +176,7 @@ class OriginPolicy(BaseModel):
     trust_declared: bool = False
     system_attack_verdict_cap: Mode = "warn"
     system_suppress_codes: list[str] = Field(default_factory=lambda: ["A-INJ-01"])
-    system_secret_threshold_delta: float = -0.10
+    system_secret_threshold_delta: float = Field(-0.10, ge=-1.0, le=1.0)
 
 
 class AttachmentPolicy(BaseModel):
@@ -186,6 +210,59 @@ class PolicyConfig(BaseModel):
     origin_policy: OriginPolicy = Field(default_factory=OriginPolicy)
     custom_patterns: list[CustomPattern] = Field(default_factory=list)
     attachments: AttachmentPolicy = Field(default_factory=AttachmentPolicy)
+
+    @field_validator("content_type_policy", mode="before")
+    @classmethod
+    def merge_content_policies(cls, value: object) -> object:
+        """적은 타입 · 필드만 기본값을 바꾼다 — 일부만 적었다고 다른 타입의 기본값이 사라지지
+        않는다."""
+        if not isinstance(value, dict):
+            return value
+        unknown = sorted(str(name) for name in value if name not in CONTENT_TYPES)
+        if unknown:
+            raise ValueError(f"unknown content types {unknown}; use {sorted(CONTENT_TYPES)}")
+        merged: dict[str, object] = {
+            name: policy.model_dump() for name, policy in _default_content_policies().items()
+        }
+        for name, override in value.items():
+            if isinstance(override, ContentPolicy):
+                override = override.model_dump(exclude_unset=True)
+            if not isinstance(override, dict):
+                merged[name] = override  # 모양이 틀렸다 — 필드 검증이 알린다
+                continue
+            base = merged.get(name)
+            merged[name] = {**base, **override} if isinstance(base, dict) else override
+        return merged
+
+    @model_validator(mode="after")
+    def validate_codes(self) -> PolicyConfig:
+        known = BUILTIN_CODES | {pattern.code for pattern in self.custom_patterns}
+
+        def check(where: str, codes: list[str]) -> None:
+            unknown = sorted(set(codes) - known)
+            if unknown:
+                raise ValueError(
+                    f"{where} names unknown codes {unknown} — a typo is ignored silently, "
+                    "so it is refused; known codes are the built-in codes and custom pattern codes"
+                )
+
+        check("codes", list(self.codes))
+        for name, policy in self.content_type_policy.items():
+            check(f"content_type_policy.{name}.suppress", policy.suppress)
+        check("origin_policy.system_suppress_codes", self.origin_policy.system_suppress_codes)
+        for pattern in self.custom_patterns:
+            default = builtin_mode(pattern.code)
+            if (
+                default is not None
+                and pattern.code not in self.codes
+                and SEVERITY[pattern.mode] < SEVERITY[default]
+            ):
+                raise ValueError(
+                    f"custom pattern {pattern.name!r} would lower the built-in {pattern.code} from "
+                    f"{default} to {pattern.mode}; give it its own code, or lower {pattern.code} "
+                    f"explicitly under `codes:`"
+                )
+        return self
 
 
 # 패키지에 들어 있는 내장 프로필 — pip 설치에는 저장소의 `config/` 가 없다.

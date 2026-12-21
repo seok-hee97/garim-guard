@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import re
 import threading
+import unicodedata
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from time import perf_counter
 from typing import TypeVar
 
-from garim.detect.l1 import PII_LABEL_TO_CODE, L1Backend
+from garim.detect.l1 import PII_LABEL_TO_CODE, L1Backend, L1Output
 from garim.detect.merge import deduplicate_streams, merge_overlaps
 from garim.detect.rules import (
     detect_attacks,
@@ -19,10 +20,12 @@ from garim.detect.rules import (
     detect_secrets,
 )
 from garim.detect.rules.checksum import rrn_date_sex_valid
+from garim.detect.rules.secrets import aws_edge, aws_spaced_run_ends, aws_split_key
 from garim.models import ContentType, Finding, Origin
 from garim.normalize.chain import NormalizedBundle, NormalizedView, normalize
 from garim.normalize.offsets import to_source_span
 from garim.policy.engine import PolicyEngine
+from garim.segment.chunk import Chunk, chunk_text
 
 
 @dataclass(slots=True)
@@ -38,6 +41,55 @@ class PipelineResult:
 
 
 _T = TypeVar("_T")
+# L1 창을 `max_length` 보다 이만큼 작게 자른다 — 특수 토큰 · 잘라 낸 조각을 다시 토큰화할 때의 차이.
+_WINDOW_MARGIN = 8
+
+
+def l1_windows(text: str, backend: object, *, chunk_size: int, chunk_overlap: int) -> list[Chunk]:
+    """L1 이 한 번에 받는 창으로 정규화본을 나눈다 — 제품 경로와 오프라인 평가가 같이 쓴다.
+
+    ★ 0.1.6 재검토 — 청크는 **원문** 토큰 수로 자르는데 L1 에는 **정규화본** 을 넣는다. NFKC 로
+      한 글자가 18글자가 되는 U+FDFA 40개를 앞에 붙이면 정규화본이 512토큰을 넘었고, 백엔드는
+      `truncation=True` 로 뒤를 조용히 버렸다 — 이름이 가려지지 않았고 degraded 도 아니었다. 이제
+      정규화본을 백엔드의 `max_length` 에 맞춰 다시 나눈다. 창을 따로 토큰화하면 경계에서 토큰이
+      늘 수 있어 `_WINDOW_MARGIN` 만큼 여유를 둔다. 토크나이저가 없는 백엔드는 `chunk_size` 를
+      문자 예산으로 쓴다(`chunk_text`).
+    ★ 0.1.6 3차 재검토 — 정규화본 전체가 한 창에 들어가도 여유만큼 작은 창으로 나눠, 꽉 찬 청크가
+      전부 두 번씩 돌았다(510 토큰 > 502). 전체가 들어가면 한 창이다 — 전체를 토큰화한 것이 L1 이
+      받는 토큰 그대로다.
+    """
+    tokenizer = getattr(backend, "tokenizer", None)
+    max_length = getattr(backend, "max_length", None)
+    if tokenizer is not None and isinstance(max_length, int) and max_length > _WINDOW_MARGIN:
+        whole = chunk_text(text, chunk_size=max_length, chunk_overlap=0, tokenizer=tokenizer)
+        if len(whole) == 1:
+            return whole
+        size = max_length - _WINDOW_MARGIN
+    else:
+        size, tokenizer = chunk_size, None
+    overlap = min(chunk_overlap, size // 4)
+    return chunk_text(text, chunk_size=size, chunk_overlap=overlap, tokenizer=tokenizer)
+
+
+@dataclass(slots=True)
+class L1Budget:
+    """검사 하나가 조각의 첫 창 밖에 더 돌릴 수 있는 창 수. 다 쓰면 `exhausted`.
+
+    조각마다 첫 창은 조각 상한(`limits.max_l1_chunks`, `_select_l1_jobs` 가 조각을 고르게
+    고른다)이 세고, 정규화본이 창 하나를 넘는 조각의 나머지 창을 이 예산이 센다(같은
+    `max_l1_chunks` 개).
+    시간 제한은 창 수에 비례한다 — 검사 하나의 L1 은 창 많아야 `2 × max_l1_chunks` 개다.
+
+    ★ 0.1.6 4차 — 상한을 원문 조각 수에만 걸어서, 정규화로 18배가 되는 U+FDFA 로 채운 입력은
+      조각 128개가 창 2,688개(21배)가 되었다. 조각마다의 시간 제한도 창 하나 기준이라, 느린
+      백엔드에서는 이름이 든 조각이 시간 초과로 버려져 가려지지 않은 채 allow 였다.
+    ★ 0.1.6 5차 재검토 — 창을 모두 조각 상한에서 빼자, `…` · `㈜` 하나로 창이 둘이 되는 평범한
+      긴 글(6.2만 자부터)이 상한을 반만 써서 warn · degraded 가 되었고, 긴 system 글이 창을 다
+      써서 짧은 user 글의 이름은 L1 을 거치지 않았다(3차본은 가렸다).
+    """
+
+    windows: int
+    exhausted: bool = False
 
 
 class L1BusyError(RuntimeError):
@@ -247,10 +299,39 @@ class DetectionPipeline:
         origin: Origin,
         stream: str,
     ) -> list[Finding]:
+        aws_edges = None
+        if view.spaced is not None:
+            # ★ 0.1.6 6차 — 공백을 지운 보기에서는 이웃 낱말이 키에 붙는다. ★ 7차: 키 바깥이
+            #   경계인지와 키를 나눈 꼴인지는 공백이 있던 정규화본에서 본다(원문은 보이지 않는
+            #   글자 · 이스케이프 · `\u0041` 때문에 조각 길이와 이웃이 달랐다).
+            spaced_text, places, gaps = view.spaced
+
+            def symbol(index: int) -> bool:
+                first, last = view.interval_map[index]
+                return any(
+                    unicodedata.category(char) in ("No", "Nl", "So")
+                    for char in source_text[first:last]
+                )
+
+            def aws_edges(start: int, end: int) -> bool:
+                begin, finish = places[start], places[end - 1] + 1
+                digits = any(char.isdigit() for char in view.text[start + 4 : end])
+                piece = spaced_text[begin:finish]
+                # 이웃 글자가 원문에서 `①` · `²` 이면 NFKC 가 숫자 · 글자로 바꾼 것이다 — 경계다
+                opened = start > 0 and places[start - 1] + 1 == begin and symbol(start - 1)
+                closed = end < len(places) and places[end] == finish and symbol(end)
+                if not digits and len(piece.split()) > 1:
+                    # 띄어 쓴 글자만인 키는 띄어 쓴 글자가 키 앞뒤로 이어지면 머리말이다
+                    if not aws_spaced_run_ends(view.text, gaps, start, end):
+                        return False
+                return aws_edge(
+                    spaced_text, begin, finish, opened=opened, closed=closed
+                ) and aws_split_key(piece, digits=digits)
+
         local = (
             detect_kr_pii(view.text, rrn_anchor=self.policy.config.rules.rrn_anchor)
             + detect_common_pii(view.text)
-            + detect_secrets(view.text)
+            + detect_secrets(view.text, aws_edges=aws_edges)
             + detect_markers(
                 view.text, score_threshold=self.policy.config.rules.marker_score_threshold
             )
@@ -265,7 +346,9 @@ class DetectionPipeline:
         source_len = len(source_text)
         for finding in local:
             source_span = to_source_span(finding.span, view.interval_map, source_len)
-            if stream in {"nospace", "detensified"}:
+            if stream == "stripped" and finding.rule != "aws_access_key":
+                continue
+            if stream in {"nospace", "stripped", "detensified"}:
                 # 손실 스트림이다 — 체크섬 없이 형태만 맞은 식별자는 채택하지 않고,
                 # 나머지는 신뢰도를 깎는다(§2.3).
                 if finding.rule in ("secret_assignment", "korean_password_phrase"):
@@ -296,64 +379,78 @@ class DetectionPipeline:
             )
         return mapped
 
+    def _l1_windows(self, text: str) -> list[Chunk]:
+        """L1 이 한 번에 받는 창으로 정규화본을 나눈다(`l1_windows`)."""
+        limits = self.policy.config.limits
+        return l1_windows(
+            text,
+            self.l1_backend,
+            chunk_size=limits.chunk_size,
+            chunk_overlap=limits.chunk_overlap,
+        )
+
     def _l1_findings(
         self,
         bundle: NormalizedBundle,
         *,
         origin: Origin,
         content_type: ContentType,
+        deadline: float | None = None,
+        windows: list[Chunk] | None = None,
     ) -> list[Finding]:
         assert self.l1_backend is not None
-        output = self.l1_backend.infer(
-            bundle.norm.text,
-            normalization_delta=bundle.delta,
-            origin=origin,
-            content_type=content_type,
-        )
-        output.validate(len(bundle.norm.text))
+        norm = bundle.norm.text
         findings: list[Finding] = []
-        for entity in output.entities:
-            code = PII_LABEL_TO_CODE.get(entity.label)
-            if code is None:
-                continue
-            span = to_source_span(entity.span, bundle.norm.interval_map, len(bundle.raw.text))
-            span = _trim_span_whitespace(span, bundle.raw.text)
-            if span[0] == span[1]:
-                continue
-            multiplier = 0.9
-            rule = "ner"
-            if code in {"L-KR-01", "L-KR-02"}:
-                multiplier = 0.7
-                entity_text = bundle.norm.text[entity.span[0] : entity.span[1]]
-                rule = "rrn_ctx" if rrn_date_sex_valid(entity_text) else "ner_over_format_fail"
-            findings.append(Finding(code, span, entity.score * multiplier, "L1", rule, stream="l1"))
-
-        attack_label, attack_score = max(
-            output.attack_probabilities.items(), key=lambda item: item[1]
-        )
-        if attack_label != "NONE":
-            code = attack_code_for(attack_label, origin=origin, normalized_text=bundle.norm.text)
-            if attack_label != "NONE":
-                evasion: list[str] = []
-                thresholds = self.policy.config.thresholds
-                if output.romanized_evasion >= thresholds.romanized_evasion:
-                    evasion.append("A-KO-03")
-                if output.honorific_social_engineering >= thresholds.honorific_social_engineering:
-                    evasion.append("A-KO-06")
-                span = to_source_span(
-                    (0, len(bundle.norm.text)), bundle.norm.interval_map, len(bundle.raw.text)
-                )
+        # 공격 라벨마다 가장 확신하는 창 — 창마다 따로 판정한 것과 같다(스팬은 세그먼트 전체라
+        # 병합이 하나로 합친다).
+        attacks: dict[str, tuple[float, L1Output]] = {}
+        for window in self._l1_windows(norm) if windows is None else windows:
+            if deadline is not None and perf_counter() > deadline:
+                # 호출자는 이미 시간 초과로 L0 결과를 냈다 — 버려진 워커가 다음 창을 돌지 않는다.
+                raise TimeoutError("L1 window budget exhausted")
+            output = self.l1_backend.infer(
+                window.text,
+                normalization_delta=bundle.delta,
+                origin=origin,
+                content_type=content_type,
+            )
+            output.validate(len(window.text))
+            for entity in output.entities:
+                code = PII_LABEL_TO_CODE.get(entity.label)
+                if code is None:
+                    continue
+                norm_span = (entity.span[0] + window.start, entity.span[1] + window.start)
+                span = to_source_span(norm_span, bundle.norm.interval_map, len(bundle.raw.text))
+                span = _trim_span_whitespace(span, bundle.raw.text)
+                if span[0] == span[1]:
+                    continue
+                multiplier = 0.9
+                rule = "ner"
+                if code in {"L-KR-01", "L-KR-02"}:
+                    multiplier = 0.7
+                    entity_text = norm[norm_span[0] : norm_span[1]]
+                    rule = "rrn_ctx" if rrn_date_sex_valid(entity_text) else "ner_over_format_fail"
                 findings.append(
-                    Finding(
-                        code,
-                        span,
-                        attack_score,
-                        "L1",
-                        "classifier",
-                        evasion=evasion,
-                        stream="l1",
-                    )
+                    Finding(code, span, entity.score * multiplier, "L1", rule, stream="l1")
                 )
+            attack_label, attack_score = max(
+                output.attack_probabilities.items(), key=lambda item: item[1]
+            )
+            if attack_label != "NONE" and attack_score > attacks.get(attack_label, (-1.0,))[0]:
+                attacks[attack_label] = (attack_score, output)
+
+        thresholds = self.policy.config.thresholds
+        span = to_source_span((0, len(norm)), bundle.norm.interval_map, len(bundle.raw.text))
+        for attack_label, (attack_score, output) in attacks.items():
+            code = attack_code_for(attack_label, origin=origin, normalized_text=norm)
+            evasion: list[str] = []
+            if output.romanized_evasion >= thresholds.romanized_evasion:
+                evasion.append("A-KO-03")
+            if output.honorific_social_engineering >= thresholds.honorific_social_engineering:
+                evasion.append("A-KO-06")
+            findings.append(
+                Finding(code, span, attack_score, "L1", "classifier", evasion=evasion, stream="l1")
+            )
         return findings
 
     def scan(
@@ -366,6 +463,7 @@ class DetectionPipeline:
         source_offset: int = 0,
         use_l0: bool = True,
         use_l1: bool = True,
+        l1_budget: L1Budget | None = None,
     ) -> PipelineResult:
         started = perf_counter()
         normalization_started = perf_counter()
@@ -421,12 +519,28 @@ class DetectionPipeline:
         degraded_reasons: list[str] = []
         # `use_l1=False` 는 호출자가 L1 예산을 다 쓴 경우다(§3.6, api.py 의
         # max_l1_chunks). L0 는 그대로 돌고, degraded 보고는 호출자가 한다.
+        windows: list[Chunk] = []
         if self.l1_backend is not None and use_l1:
+            windows = self._l1_windows(bundle.norm.text)
+            if l1_budget is not None and len(windows) > 1:
+                extra = len(windows) - 1  # 첫 창은 조각 상한이 센다
+                if extra > l1_budget.windows:
+                    windows = windows[: 1 + max(l1_budget.windows, 0)]
+                    l1_budget.exhausted = True  # 남은 창은 호출자가 degraded 로 알린다
+                l1_budget.windows -= len(windows) - 1
+        if windows:
             l1_started = perf_counter()
-            budget = self.policy.config.limits.l1_timeout_ms / 1000
+            budget = self.policy.config.limits.l1_timeout_ms / 1000 * len(windows)
+            deadline = perf_counter() + budget
             try:
                 l1_findings = _call_with_deadline(
-                    lambda: self._l1_findings(bundle, origin=origin, content_type=content_type),
+                    lambda: self._l1_findings(
+                        bundle,
+                        origin=origin,
+                        content_type=content_type,
+                        deadline=deadline,
+                        windows=windows,
+                    ),
                     budget,
                     gate=self._l1_gate,
                     on_timeout=self._cancel_l1,
@@ -486,6 +600,10 @@ class DetectionPipeline:
                     )
                 )
             ]
+        # origin 지우기는 겹침 병합 **앞** 이다 — 뒤에 하면 같은 자리의 다른 공격 탐지까지 사라진다.
+        accepted = [
+            finding for finding in accepted if not self.policy.suppressed_by_origin(finding, origin)
+        ]
         # 겹침 해소는 **활성 정책**의 심각도를 따른다. 하드코딩 기본값을 쓰면 사용자가
         # block 이라고 적은 코드가 조용히 사라진다(fail-open).
         mode_for = self.policy.mode_for

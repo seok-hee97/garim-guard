@@ -556,9 +556,13 @@ def test_proxy_binds_ipv6_loopback() -> None:
 
     if not socket.has_ipv6:
         pytest.skip("no IPv6")
+    # ★ 0.1.6 재검토 — `build_server` 의 OSError 를 통째로 skip 으로 바꿔서, 서버가 IPv6 를 다시 못
+    #   열게 되어도 이 회귀 테스트는 초록이었다. 운영체제에 `::1` 이 정말 없을 때만 건너뛴다.
     try:
-        config = ProxyConfig(upstream_base_url="http://127.0.0.1:9/v1")
-        server = build_server(config, host="::1", port=0)
+        with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as probe:
+            probe.bind(("::1", 0))
     except OSError:
-        pytest.skip("IPv6 loopback unavailable")
+        pytest.skip("IPv6 loopback unavailable on this host")
+    config = ProxyConfig(upstream_base_url="http://127.0.0.1:9/v1")
+    server = build_server(config, host="::1", port=0)
     server.server_close()

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import bisect
 import re
+import threading
 import unicodedata
 
 from garim.mask.josa import correct_particle
@@ -31,9 +33,11 @@ class Vault:
 
     ★ 데이터클래스가 아니다 — 데이터클래스였을 때 `dataclasses.asdict(result)` 같은 범용
       직렬화가 `entries` 를 평범한 dict 로 펼쳐 원문 값을 꺼냈다(전수 검토 2026-10-28).
+    ★ 0.1.6 재검토 — 잠금이 없어서, 한 볼트를 스레드 넷이 나눠 쓰면 값 2만 개 중 2,196개가 다른 값과
+      같은 토큰을 받았다(번호를 읽고 쓰는 사이에 끼어들었다). 복원하면 엉뚱한 값이 나온다.
     """
 
-    __slots__ = ("scope", "entries", "counters", "_reverse", "_literals")
+    __slots__ = ("scope", "entries", "counters", "_reverse", "_literals", "_lock")
 
     def __init__(self, scope: str = "session") -> None:
         if scope not in {"task", "session"}:
@@ -44,9 +48,26 @@ class Vault:
         self._reverse: dict[tuple[str, str], str] = {}
         # 입력에 원래 있던 토큰 모양 글자 — 복원하지 않고, "없는 토큰" 으로 세지도 않는다.
         self._literals: set[str] = set()
+        self._lock = threading.RLock()
 
     def __repr__(self) -> str:
         return f"Vault(scope={self.scope!r}, entries=<redacted:{len(self.entries)}>)"
+
+    # 복사 · 피클은 잠금 없이 상태만 옮긴다 — `dataclasses.asdict(result)` 가 볼트를 deepcopy 한다.
+    def __getstate__(self) -> dict[str, object]:
+        with self._lock:
+            return {
+                "scope": self.scope,
+                "entries": dict(self.entries),
+                "counters": dict(self.counters),
+                "_reverse": dict(self._reverse),
+                "_literals": set(self._literals),
+            }
+
+    def __setstate__(self, state: dict[str, object]) -> None:
+        for name, value in state.items():
+            object.__setattr__(self, name, value)
+        self._lock = threading.RLock()
 
     def reserve_literals(self, text: str) -> None:
         """입력에 이미 있는 `<PHONE_1>` 같은 글자보다 큰 번호부터 쓴다.
@@ -54,6 +75,10 @@ class Vault:
         ★ 5차 검토 — `예시 <PHONE_1> … 010-1234-5678` 에서 실제 번호도 `<PHONE_1>` 이 되어
         상류가 같은 토큰 둘을 받았고, 응답을 복원하면 예시 자리까지 실제 번호로 바뀌었다.
         """
+        with self._lock:
+            self._reserve(text)
+
+    def _reserve(self, text: str) -> None:
         for match in _TOKEN.finditer(text):
             label, number = match.group(1).upper(), int(match.group(2))
             canonical = f"<{label}_{number}>"
@@ -65,6 +90,10 @@ class Vault:
                     self.counters[label] = max(self.counters.get(label, 0), number)
 
     def token_for(self, value: str, label: str) -> str:
+        with self._lock:
+            return self._token_for(value, label)
+
+    def _token_for(self, value: str, label: str) -> str:
         key = (label, _coreference_key(value))
         existing = self._reverse.get(key)
         if existing is not None:
@@ -87,14 +116,16 @@ class Vault:
     def restore_with_status(self, text: str) -> tuple[str, bool]:
         """Restore known tokens and report whether a vault-shaped token was missing."""
 
+        # 읽기만 한다 — `dict.get` · `in` 은 원자적이라 잠그지 않는다(쓰기는 `_lock` 안에서만).
+        entries, literals = self.entries, self._literals
         missing = False
 
         def replace(match: re.Match[str]) -> str:
             nonlocal missing
             canonical = f"<{match.group(1).upper()}_{int(match.group(2))}>"
-            value = self.entries.get(canonical)
+            value = entries.get(canonical)
             if value is None:
-                missing = missing or canonical not in self._literals
+                missing = missing or canonical not in literals
                 return match.group(0)
             particle = match.group(3)
             following = text[match.end() : match.end() + 1]
@@ -125,6 +156,17 @@ def mask_text(
     ★ 초판은 뒤에서부터 문자열을 잘라 붙여 탐지 수 × 길이만큼 복사했고(제곱), 겹치는 스팬이
     오면 원문 글자가 남거나 토큰이 깨졌으며, 번호가 뒤에서부터 매겨졌다(`<EMAIL_2>` 가 앞).
     """
+    return masked_layout(text, findings, vault=vault, labels=labels)[0]
+
+
+def masked_layout(
+    text: str,
+    findings: list[Finding],
+    *,
+    vault: Vault,
+    labels: dict[str, str],
+) -> tuple[str, list[tuple[int, int, int, int]]]:
+    """`mask_text` 와 같은 글과, 토큰마다 (가린 글의 시작 · 끝, 원문의 시작 · 끝)."""
     regions: list[tuple[int, int, str]] = []
     for finding in sorted(findings, key=lambda item: (item.span[0], -item.span[1])):
         start, end = finding.span
@@ -136,10 +178,31 @@ def mask_text(
             continue
         regions.append((start, end, labels.get(finding.code, "SENSITIVE")))
     pieces: list[str] = []
-    cursor = 0
+    layout: list[tuple[int, int, int, int]] = []
+    cursor = place = 0
     for start, end, label in regions:
+        token = vault.token_for(text[start:end], label)
         pieces.append(text[cursor:start])
-        pieces.append(vault.token_for(text[start:end], label))
+        place += start - cursor
+        layout.append((place, place + len(token), start, end))
+        pieces.append(token)
+        place += len(token)
         cursor = end
     pieces.append(text[cursor:])
-    return "".join(pieces)
+    return "".join(pieces), layout
+
+
+def source_span(span: tuple[int, int], layout: list[tuple[int, int, int, int]]) -> tuple[int, int]:
+    """가린 글의 구간을 원문 구간으로 — 토큰에 걸친 끝은 토큰이 가린 원문 전체를 품는다."""
+    starts = [item[0] for item in layout]
+
+    def place(position: int, *, closing: bool) -> int:
+        index = bisect.bisect_right(starts, position - closing) - 1
+        if index < 0:
+            return position
+        masked_start, masked_end, start, end = layout[index]
+        if position < masked_end or (closing and position == masked_end):
+            return end if closing else start
+        return end + position - masked_end
+
+    return place(span[0], closing=False), place(span[1], closing=True)
