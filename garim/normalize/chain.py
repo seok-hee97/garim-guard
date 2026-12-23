@@ -764,15 +764,17 @@ def _has_terminal_marks(text: str) -> bool:
     return "\x1b" in text or "\x08" in text or _BARE_CR.search(text) is not None
 
 
-# 커서를 왼쪽 · 위로 되돌릴 수 있는 이동 — 줄바꿈이 아닌 CR, CSI 이동(`D` · `G` · `` ` `` · `H` ·
-# `f` · `A` · `F` · `Z` · `d` · `u`), ESC `8` · `M`. 지우기(`K` · `J` · `X`) · 색은 넣지 않는다.
-_CURSOR_BACK = re.compile(r"\r(?!\n)|\x1b(?:\[[\x20-\x3f]*+[ADFGHZdfu`]|[8M])")
+# 같은 줄에서 커서를 왼쪽으로 몇 칸 옮기는 CSI `D` — zsh 가 기록을 되부르며 공통 앞부분 뒤로
+# 돌아갈 때 쓴다. ★ 0.1.6 12차: 11차는 CR · 열 · 위치 이동(`G` · `H` …)도 넣어, 줄을 넘겨 다시
+# 그리는 tmux(`ESC[r;cH ESC[1K CR`) · node(` ESC[1G`) · zsh(` CR ESC[K`) 출력과 CR + 지우기로
+# 나눈 값(`010-1234-\r␛[K5678`)을 놓쳤다(10차는 잡았다).
+_CURSOR_LEFT = re.compile(r"\x1b\[[\x20-\x3f]*+D")
 
 
-def moves_cursor_back(text: str) -> bool:
-    """커서를 왼쪽 · 위로 되돌리는 이동이 있는가 — 터미널 보기처럼 JSON 이스케이프(`\\u001b`)를 푼
-    뒤에 본다(★ 0.1.6 11차: asciinema 녹화는 시퀀스를 `\\u001b[9D` 로 적는다)."""
-    return _CURSOR_BACK.search(_unescape_json(text, identity_map(len(text)))[0]) is not None
+def moves_cursor_left(text: str) -> bool:
+    """커서를 같은 줄 왼쪽으로 옮기는 CSI `D` 가 있는가 — 터미널 보기처럼 JSON 이스케이프
+    (`\\u001b`)를 푼 뒤에 본다(★ 0.1.6 11차: asciinema 녹화는 시퀀스를 `\\u001b[9D` 로 적는다)."""
+    return _CURSOR_LEFT.search(_unescape_json(text, identity_map(len(text)))[0]) is not None
 
 
 def draws_in_terminal(text: str) -> bool:
@@ -796,8 +798,10 @@ def normalize(text: str) -> NormalizedBundle:
         # 띄운 값을 CR 로 겹쳐 그리면 어느 보기도 이어 보지 않았다. ★ 8차: 묶어 쓴 AWS 키 사이에
         # 커서 · 지우기 시퀀스를 넣으면 지운 글에서만 이어진다). ★ 9차: 지운 글은 덮어써서 화면에
         # 없는 진행 줄까지 이어 붙여 `token 47% 3902/9999` 를 고엔트로피 시크릿으로 잡았다 — 그
-        # 보기는 `stripped` 로 두어 고엔트로피 시크릿(L-SEC-05)을 받지 않는다. ★ 11차: 커서를 되돌린
-        # 자리를 건너 이어진 개인 식별 번호도 받지 않는다(zsh 의 기록 되부르기 — 파이프라인).
+        # 보기는 `stripped` 로 두어 고엔트로피 시크릿(L-SEC-05)을 받지 않는다. ★ 11차: 커서를
+        # 왼쪽으로 옮긴 자리(CSI `D`)를 건너 이어진 개인 식별 번호도 받지 않는다(zsh 의 기록
+        # 되부르기 — 파이프라인. ★ 12차: CR · 열 · 위치 이동은 넣지 않는다 — 줄 넘김 다시 그리기를
+        # 놓쳤다).
         folded_view, stripped_view = terminal
         terminal.append(_without_spaces(folded_view))
         terminal.append(replace(_without_spaces(stripped_view), name="stripped"))

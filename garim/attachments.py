@@ -872,11 +872,15 @@ _UNSURE_PDF_SKIPPED = frozenset({"unreadable", "no_text"})
 # 압축한 항목인지 풀어 보는 양(항목 모두를 합쳐). ★ 10차: 9차는 이 상수를 글로 읽히는 PDF 스트림
 # 상한과 같은 이름(`_MAX_INFLATED`)으로 두어, 그 상한이 1MB 에서 64MB 가 됐다.
 _MAX_MEMBER_INFLATED = 64 * 1024 * 1024
+# 공유 한도를 다 써도 항목마다 제 압축 크기의 이만큼은 풀어 본다 — 보통 PDF 는 1.2배 안으로
+# 풀린다. 더 푸는 양은 훑는 바이트의 네 배로 묶인다. ★ 12차: 64MB 넘게 풀리는 항목 뒤의 PDF
+# 항목은 한 바이트에 한도에 닿아, 순서만 바꾼 zip 이 막혔다.
+_MEMBER_INFLATE_FLOOR = 4
 # 한도에 닿을 때 이미 푼 바이트와 겹쳐 PDF 표지를 찾는 너비 — 경계에 걸친 표지(`%PDF-` ·
 # `12 0 obj`)를 놓치지 않는다. 넓으면 한도 바로 앞에서 끝난 PDF 의 표지까지 본다.
 _INFLATE_MARK_OVERLAP = 64
 # 그대로 담은 블록으로 나눠 읽는 블록 수(항목 모두를 합쳐) — 넘으면 너무 큰 문서다. 실제
-# 도구는 64KB 블록을 쓴다(8MB 에 약 128개). ★ 11차: 빈 블록(`00 00 00 ff ff`) 백만 개를
+# 도구는 32 ~ 64KB 블록을 쓴다(8MB 에 수백 개). ★ 11차: 빈 블록(`00 00 00 ff ff`) 백만 개를
 # 블록마다 파이썬으로 돌았다.
 _MAX_STORED_BLOCKS = 1 << 16
 
@@ -922,7 +926,8 @@ def _stored_pdf_candidates(raw: bytes) -> list[tuple[bytes, frozenset[str]]]:
                     if (marks := _find_pdf_marks(scope, False)) is None:
                         continue
                 else:
-                    size = _inflated_size(scope, _MAX_MEMBER_INFLATED - inflated)
+                    limit = max(_MAX_MEMBER_INFLATED - inflated, _MEMBER_INFLATE_FLOOR * len(scope))
+                    size = _inflated_size(scope, limit)
                     if size is not None:
                         inflated += size
                         continue

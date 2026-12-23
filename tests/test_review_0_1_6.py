@@ -5455,7 +5455,7 @@ def test_a_pdf_before_a_long_compressed_tail_is_not_too_large(
 def test_a_member_of_many_tiny_stored_blocks_is_too_large() -> None:
     """★ 11차 — 빈 그대로 담은 블록(`00 00 00 ff ff`) 115만 개를 둔 5.5MB 항목을 블록마다 파이썬으로
     돌아, 요청 하나가 2.9초(9차 1.5초)를 썼다. 항목 모두를 합친 블록 수에 상한을 둔다(실제 도구는
-    64KB 블록을 써 8MB 에 약 128개다)."""
+    32 ~ 64KB 블록을 써 8MB 에 수백 개다)."""
     assert attachments._MAX_STORED_BLOCKS == 1 << 16
     pdf = _free_pdf(_shown("Quarterly report"))
     body = b"\x00" + struct.pack("<HH", len(pdf), len(pdf) ^ 0xFFFF) + pdf
@@ -5472,17 +5472,134 @@ def test_a_member_of_many_tiny_stored_blocks_is_too_large() -> None:
     "text",
     [
         "ls 4111 1111" + _ESCAPE + "[9D1111 1111" + _ESCAPE + "[?2004l\r\r\n",
-        "ls 4111 1111" + _ESCAPE + "[4G1111 1111",
-        "id 4111 1111\r" + _ESCAPE + "[K1111 1111",
+        "ls 4111 1111" + _ESCAPE + "[D" + _ESCAPE + "[8D1111 1111",
         '[0.5, "o", "ls 4111 1111\\u001b[9D1111 1111"]',
-        "id 4111 1111\\r\\u001b[K1111 1111",
     ],
-    ids=["cursor-left", "cursor-column", "carriage-return", "asciinema", "json-escaped"],
+    ids=["cursor-left", "cursor-left-twice", "asciinema"],
 )
 def test_a_line_redrawn_after_moving_the_cursor_back_is_not_joined(text: str) -> None:
     """★ 11차 — zsh 는 기록을 되부르며 공통 앞부분 뒤로 커서를 되돌리고(`ESC[9D`) 새 꼬리만 다시
     그린다. 10차는 시퀀스만 지운 보기에서 옛 꼬리와 새 꼬리를 이어 카드로 가렸다(9차 · 0.1.5 는
-    허용). asciinema 녹화처럼 JSON 이스케이프로 적은 시퀀스도 같다. 지우기(`ESC[1K`)만 건넌 값은
-    그대로 잡는다(위 10차 시험)."""
+    허용). asciinema 녹화처럼 JSON 이스케이프로 적은 시퀀스도 같다. 지우기(`ESC[1K`) · CR ·
+    열 이동만 건넌 값은 그대로 잡는다(위 10차 · 아래 12차 시험)."""
     result = Inspector().check([Segment(text, origin="user")], mode="interactive")
     assert result.verdict == "allow", result.leaks
+
+
+# ── 0.1.6 12차 재검토 ────────────────────────────────────────────────────────
+
+
+def _zip_entries(entries: list[tuple[bytes, bytes, bytes]]) -> bytes:
+    """deflate 로 적은 항목 여럿(이름, 압축한 바이트, 푼 바이트)과 중앙 디렉터리."""
+    local, central = b"", b""
+    for name, body, plain in entries:
+        sizes = (zlib.crc32(plain), len(body), len(plain))
+        header = struct.pack("<4s5H3L2H", b"PK\x03\x04", 20, 0, 8, 0, 0x5821, *sizes, len(name), 0)
+        central += (
+            struct.pack(
+                "<4s6H3L5H2L",
+                b"PK\x01\x02",
+                20,
+                20,
+                0,
+                8,
+                0,
+                0x5821,
+                *sizes,
+                len(name),
+                0,
+                0,
+                0,
+                0,
+                0,
+                len(local),
+            )
+            + name
+        )
+        local += header + name + body
+    count = len(entries)
+    end = struct.pack("<4s4H2LH", b"PK\x05\x06", 0, 0, count, count, len(central), len(local), 0)
+    return local + central + end
+
+
+def _mixed_deflate(head: bytes, tail: bytes) -> bytes:
+    """`head` 는 그대로 담은 블록, `tail` 은 허프만 블록인 deflate 한 덩어리."""
+    stored = zlib.compressobj(0, zlib.DEFLATED, -zlib.MAX_WBITS)
+    body = stored.compress(head) + stored.flush(zlib.Z_FULL_FLUSH)
+    packed = zlib.compressobj(9, zlib.DEFLATED, -zlib.MAX_WBITS)
+    return body + packed.compress(tail) + packed.flush()
+
+
+def test_a_pdf_member_after_a_long_compressed_member_is_still_checked(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """★ 12차 — 11차는 한도에 닿아 압축으로 본 항목이 공유 한도를 다 써, 그 뒤의 PDF 항목(압축해도
+    표지가 드러난다)이 한 바이트에 한도에 닿아 너무 큰 문서가 됐다 — 순서만 바꾼 zip 은 통과했다.
+    항목마다 제 압축 크기의 네 배까지는 풀어 본다."""
+    pytest.importorskip("pypdf")
+    monkeypatch.setattr(attachments, "_MAX_MEMBER_INFLATED", 1 << 20)
+    pdf = _free_pdf(_shown("Quarterly report"))
+    backup = _mixed_deflate(pdf, bytes(8 << 20))
+    report = _mixed_deflate(pdf[:400], pdf[400:])
+    entries = {
+        "tar": (b"backup.tar", backup, pdf + bytes(8 << 20)),
+        "pdf": (b"report.pdf", report, pdf),
+    }
+    assert b"%PDF-" in report and attachments._inflated_size(report, 10**6) == len(pdf)
+    for order in (("tar", "pdf"), ("pdf", "tar"), ("tar", "tar")):
+        raw = _zip_entries([entries[name] for name in order])
+        assert attachments._stored_pdf_candidates(raw) == [], order
+        status, _, upstream = _send(
+            _file_request("data:application/zip;base64," + base64.b64encode(raw).decode())
+        )
+        assert status == 200 and len(upstream.wire) == 1, order
+
+
+@pytest.mark.parametrize(
+    ("text", "code", "hidden"),
+    [
+        ("전화 010-1234-\r" + _ESCAPE + "[K5678", "L-CM-02", "5678"),
+        ("전화 010-1234-" + _ESCAPE + "[2K\r5678", "L-CM-02", "5678"),
+        ("카드 4111 1111 \r" + _ESCAPE + "[K1111 1111", "L-CM-01", "1111 1111"),
+        ("메일 hong.gildong@\r" + _ESCAPE + "[Kexample.test", "L-CM-03", "example.test"),
+        ('[0.5, "o", "전화 010-1234-\\r\\u001b[K5678"]', "L-CM-02", "5678"),
+        (
+            "xxxxxxxx call 010-1234-567" + _ESCAPE + "[12;40H" + _ESCAPE + "[1K\r8 now",
+            "L-CM-02",
+            "567",
+        ),
+        (
+            "v = 'xx call 010-1234-56" + _ESCAPE + "[1G" + _ESCAPE + "[0J> v = 'xx call "
+            "010-1234-567 " + _ESCAPE + "[1G8 now'",
+            "L-CM-02",
+            "8 now",
+        ),
+        (
+            "xxxx mail hong.gildong@example.t \r" + _ESCAPE + "[Ke\rest ok",
+            "L-CM-03",
+            "example.t",
+        ),
+    ],
+    ids=[
+        "cr-erase-phone",
+        "erase-cr-phone",
+        "cr-erase-card",
+        "cr-erase-mail",
+        "asciinema",
+        "tmux-pane-wrap",
+        "node-wrap",
+        "zsh-wrap",
+    ],
+)
+def test_a_value_split_by_a_line_redraw_is_still_found(text: str, code: str, hidden: str) -> None:
+    """★ 12차 — 11차는 시퀀스만 지운 보기에서 CR · 열 · 위치 이동까지 건넌 개인 식별 번호를 받지
+    않아, CR + 지우기로 나눈 값과 줄을 넘겨 다시 그린 tmux 왼쪽 창(`ESC[r;cH ESC[1K CR`) ·
+    node(` ESC[1G`) · zsh(` CR ESC[K`) 출력의 값을 놓쳤다(10차는 잡았다). 상류는 이어 읽는다."""
+    for policy in (None, "strict"):
+        result = Inspector(policy).check([Segment(text, origin="user")], mode="interactive")
+        assert result.verdict == "mask", (policy, result.leaks)
+        assert any(finding.code == code for finding in result.leaks), result.leaks
+    request = {"model": "x", "messages": [{"role": "user", "content": text}]}
+    status, headers, upstream = _send(request)
+    assert status == 200 and headers["X-Garim-Verdict"] == "mask"
+    assert hidden not in json.loads(upstream.wire[0])["messages"][0]["content"]
