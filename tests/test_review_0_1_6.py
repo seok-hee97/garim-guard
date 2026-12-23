@@ -5160,7 +5160,7 @@ def test_a_zip_of_compressed_pdfs_is_not_a_broken_pdf() -> None:
     packed = zlib.compressobj(9, zlib.DEFLATED, -zlib.MAX_WBITS)
     body += packed.compress(tail) + packed.flush()
     assert b"%PDF-" in body and attachments._inflated_size(body, 10**6) == len(pdf)
-    assert attachments._stored_blocks(body) is None
+    assert attachments._stored_blocks(body, [1 << 16]) is None
     local = _zip_entry(b"report.pdf", body, pdf)
     assert zipfile.ZipFile(io.BytesIO(local)).read("report.pdf") == pdf
     assert attachments._stored_pdf_candidates(local) == []
@@ -5351,7 +5351,8 @@ def test_text_pdf_streams_are_still_inflated_up_to_one_megabyte() -> None:
 )
 def test_a_cell_inside_overlapping_columns_of_one_style_is_drawn(columns: str) -> None:
     """★ 10차 — 9차는 마지막으로 시작한 범위만 찾아, 같은 스타일로 겹친 넓은 범위의 E 열 셀을
-    그리지 않았다(리브레오피스는 그린다)."""
+    그리지 않았다(넓은 범위가 앞이면 리브레오피스는 그린다. 좁은 범위가 앞이면 리브레오피스는 뒤
+    범위를 버리지만, 가림은 더 잡는 쪽으로 그린다)."""
     _assert_blocked(_sheet(columns, '<row r="1"><c r="E1"><v>1012345678</v></c></row>'), _XLSX)
 
 
@@ -5367,7 +5368,121 @@ def test_columns_of_different_styles_that_overlap_anywhere_are_unreadable() -> N
 
 @pytest.mark.parametrize("value", ["True", "TRUE", "T", "On"])
 def test_custom_format_is_read_like_libreoffice(value: str) -> None:
-    """★ 10차 — 리브레오피스는 소문자 `true` · `t` · `on` 과 0 아닌 수만 참으로 읽는다. 9차는
-    소문자로 바꿔 읽어, 리브레오피스가 열 스타일로 그린 전화번호를 행 스타일로만 그렸다."""
+    """★ 10차 — 9차는 소문자로 바꿔 읽어, 리브레오피스가 열 스타일로 그린 전화번호(`True` 는
+    거짓이다)를 행 스타일로만 그렸다."""
     rows = f'<row r="1" s="0" customFormat="{value}"><c r="B1"><v>1012345678</v></c></row>'
     _assert_blocked(_sheet(_PHONE_COLUMN, rows), _XLSX)
+
+
+# ── 0.1.6 11차 재검토 ────────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        " true",
+        "true ",
+        "\ttrue",
+        "-1",
+        "2147483648",
+        "4294967297",
+        "10000000000",
+        "2",
+        "t",
+        "on",
+        "",
+    ],
+)
+@pytest.mark.parametrize("where", ["column", "row"])
+def test_custom_format_that_apps_read_differently_draws_both_styles(value: str, where: str) -> None:
+    """★ 11차 — 10차는 앞뒤 공백을 지우고 `-1` 을 거짓 · int32 를 넘는 수를 참으로 읽어,
+    리브레오피스(` true` 는 거짓, `-1` 은 참, `4294967297` 은 거짓)가 그린 전화번호를 놓쳤다.
+    엑셀(xsd:boolean)과 리브레오피스가 다르게 읽는 값은 행 · 열 스타일로 다 그린다."""
+    if where == "column":
+        columns, cell, style = _PHONE_COLUMN, "B1", "0"
+    else:
+        columns, cell, style = "", "A1", "1"
+    rows = (
+        f'<row r="1" s="{style}" customFormat="{value}"><c r="{cell}"><v>1012345678</v></c></row>'
+    )
+    _assert_blocked(_sheet(columns, rows), _XLSX)
+
+
+@pytest.mark.parametrize(
+    ("columns", "rows"),
+    [
+        (
+            _PHONE_COLUMN,
+            '<row r="1" s="0" customFormat="true"><c r="B1"><v>1012345678</v></c></row>',
+        ),
+        ("", '<row r="1" s="1" customFormat="0"><c r="A1"><v>1012345678</v></c></row>'),
+        ("", '<row r="1" s="1" customFormat="false"><c r="A1"><v>1012345678</v></c></row>'),
+    ],
+    ids=["true", "zero", "false"],
+)
+def test_custom_format_that_apps_read_alike_draws_one_style(columns: str, rows: str) -> None:
+    """★ 11차 — `1` · `true` · `0` · `false` 는 두 앱이 같게 읽으므로 한쪽 스타일로만 그린다."""
+    extraction = extract_document(_sheet(columns, rows))
+    assert extraction is not None and extraction.text is not None
+    assert "1012345678" in extraction.text and PHONE not in extraction.text
+
+
+def test_a_pdf_before_a_long_compressed_tail_is_not_too_large(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """★ 11차 — 10차는 풀어 보는 한도에 닿으면 늘 너무 큰 문서로 보아, PDF 와 0 으로 찬 70MB
+    파일을 묶은 tar 를 보통 방식으로 담은 0.8MB zip 을 막았다. 아직 풀지 않은 바이트에 PDF 표지가
+    없으면 압축한 항목이다(한도 뒤에 둔 PDF 는 여전히 너무 큰 문서다 — 위 10차 시험)."""
+    pytest.importorskip("pypdf")
+    monkeypatch.setattr(attachments, "_MAX_MEMBER_INFLATED", 1 << 20)
+    pdf = _free_pdf(_shown("Quarterly report"))
+    stored = zlib.compressobj(0, zlib.DEFLATED, -zlib.MAX_WBITS)
+    body = stored.compress(pdf) + stored.flush(zlib.Z_FULL_FLUSH)
+    packed = zlib.compressobj(9, zlib.DEFLATED, -zlib.MAX_WBITS)
+    body += packed.compress(bytes(8 << 20)) + packed.flush()
+    plain = pdf + bytes(8 << 20)
+    raw = _zip_entry(b"backup.tar", body, plain)
+    assert zipfile.ZipFile(io.BytesIO(raw)).read("backup.tar") == plain
+    assert b"%PDF-" in body and attachments._stored_pdf_candidates(raw) == []
+    extraction = extract_document(raw)
+    assert extraction is None or extraction.reason is None
+    status, _, upstream = _send(
+        _file_request("data:application/zip;base64," + base64.b64encode(raw).decode())
+    )
+    assert status == 200 and len(upstream.wire) == 1
+
+
+def test_a_member_of_many_tiny_stored_blocks_is_too_large() -> None:
+    """★ 11차 — 빈 그대로 담은 블록(`00 00 00 ff ff`) 115만 개를 둔 5.5MB 항목을 블록마다 파이썬으로
+    돌아, 요청 하나가 2.9초(9차 1.5초)를 썼다. 항목 모두를 합친 블록 수에 상한을 둔다(실제 도구는
+    64KB 블록을 써 8MB 에 약 128개다)."""
+    assert attachments._MAX_STORED_BLOCKS == 1 << 16
+    pdf = _free_pdf(_shown("Quarterly report"))
+    body = b"\x00" + struct.pack("<HH", len(pdf), len(pdf) ^ 0xFFFF) + pdf
+    body += b"\x00\x00\x00\xff\xff" * 70_000 + b"\x01\x00\x00\xff\xff"
+    raw = _zip_entry(b"a.pdf", body, pdf)
+    assert zipfile.ZipFile(io.BytesIO(raw)).read("a.pdf") == pdf
+    started = time.perf_counter()
+    extraction = extract_document(raw)
+    assert extraction is not None and extraction.reason == "too_large"
+    assert time.perf_counter() - started < 2.0
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "ls 4111 1111" + _ESCAPE + "[9D1111 1111" + _ESCAPE + "[?2004l\r\r\n",
+        "ls 4111 1111" + _ESCAPE + "[4G1111 1111",
+        "id 4111 1111\r" + _ESCAPE + "[K1111 1111",
+        '[0.5, "o", "ls 4111 1111\\u001b[9D1111 1111"]',
+        "id 4111 1111\\r\\u001b[K1111 1111",
+    ],
+    ids=["cursor-left", "cursor-column", "carriage-return", "asciinema", "json-escaped"],
+)
+def test_a_line_redrawn_after_moving_the_cursor_back_is_not_joined(text: str) -> None:
+    """★ 11차 — zsh 는 기록을 되부르며 공통 앞부분 뒤로 커서를 되돌리고(`ESC[9D`) 새 꼬리만 다시
+    그린다. 10차는 시퀀스만 지운 보기에서 옛 꼬리와 새 꼬리를 이어 카드로 가렸다(9차 · 0.1.5 는
+    허용). asciinema 녹화처럼 JSON 이스케이프로 적은 시퀀스도 같다. 지우기(`ESC[1K`)만 건넌 값은
+    그대로 잡는다(위 10차 시험)."""
+    result = Inspector().check([Segment(text, origin="user")], mode="interactive")
+    assert result.verdict == "allow", result.leaks

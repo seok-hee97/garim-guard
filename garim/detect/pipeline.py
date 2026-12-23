@@ -22,7 +22,7 @@ from garim.detect.rules import (
 from garim.detect.rules.checksum import rrn_date_sex_valid
 from garim.detect.rules.secrets import aws_edge, aws_spaced_run_ends, aws_split_key
 from garim.models import ContentType, Finding, Origin
-from garim.normalize.chain import NormalizedBundle, NormalizedView, normalize
+from garim.normalize.chain import NormalizedBundle, NormalizedView, moves_cursor_back, normalize
 from garim.normalize.offsets import to_source_span
 from garim.policy.engine import PolicyEngine
 from garim.segment.chunk import Chunk, chunk_text
@@ -351,6 +351,17 @@ class DetectionPipeline:
                 #   `token 47% 3902/9999` 를 고엔트로피 시크릿으로 잡았다. ★ 10차: 9차는 이
                 #   보기에서 AWS 키만 받아, 한 줄 지우기(`ESC[1K`) 앞뒤로 나눈 전화 · 카드 · 키를
                 #   놓쳤다(8차는 잡았다) — 고엔트로피 하나만 받지 않는다.
+                continue
+            if (
+                stream == "stripped"
+                and _is_pii_finding(finding)
+                and moves_cursor_back(source_text[source_span[0] : source_span[1]])
+            ):
+                # ★ 0.1.6 11차 재검토 — 이 보기는 커서 이동을 따르지 않아, zsh 가 기록을 되부르며
+                #   공통 앞부분 뒤로 커서를 되돌리고(`ESC[9D`) 새 꼬리를 그린 출력에서 옛 꼬리와 새
+                #   꼬리의 숫자를 이어 카드로 가렸다(`ls 4111 1111␛[9D1111 1111`, 9차 · 0.1.5 는
+                #   허용). 되돌린 자리를 건너 이어진 개인 식별 번호는 받지 않는다 — 공백이 있는
+                #   시퀀스만 지운 보기와 화면 보기(`terminal`)는 그대로 본다.
                 continue
             if stream in {"nospace", "stripped", "detensified"}:
                 # 손실 스트림이다 — 체크섬 없이 형태만 맞은 식별자는 채택하지 않고,

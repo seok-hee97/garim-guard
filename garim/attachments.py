@@ -869,10 +869,16 @@ _STORED_PDF_SKIPPED = frozenset({"no_text"})
 _UNSURE_PDF_SKIPPED = frozenset({"unreadable", "no_text"})
 
 
-# 압축한 항목인지 풀어 보는 양(항목 모두를 합쳐) — 넘으면 너무 큰 문서다. ★ 10차: 9차는 이
-# 상수를 글로 읽히는 PDF 스트림 상한과 같은 이름(`_MAX_INFLATED`)으로 두어, 그 상한이 1MB 에서
-# 64MB 가 됐다.
+# 압축한 항목인지 풀어 보는 양(항목 모두를 합쳐). ★ 10차: 9차는 이 상수를 글로 읽히는 PDF 스트림
+# 상한과 같은 이름(`_MAX_INFLATED`)으로 두어, 그 상한이 1MB 에서 64MB 가 됐다.
 _MAX_MEMBER_INFLATED = 64 * 1024 * 1024
+# 한도에 닿을 때 이미 푼 바이트와 겹쳐 PDF 표지를 찾는 너비 — 경계에 걸친 표지(`%PDF-` ·
+# `12 0 obj`)를 놓치지 않는다. 넓으면 한도 바로 앞에서 끝난 PDF 의 표지까지 본다.
+_INFLATE_MARK_OVERLAP = 64
+# 그대로 담은 블록으로 나눠 읽는 블록 수(항목 모두를 합쳐) — 넘으면 너무 큰 문서다. 실제
+# 도구는 64KB 블록을 쓴다(8MB 에 약 128개). ★ 11차: 빈 블록(`00 00 00 ff ff`) 백만 개를
+# 블록마다 파이썬으로 돌았다.
+_MAX_STORED_BLOCKS = 1 << 16
 
 
 def _stored_pdf_candidates(raw: bytes) -> list[tuple[bytes, frozenset[str]]]:
@@ -887,11 +893,16 @@ def _stored_pdf_candidates(raw: bytes) -> list[tuple[bytes, frozenset[str]]]:
       deflate 도 끝까지 풀린다고 빼, 바이트에 그대로 드러난 깨진 PDF 를 보냈다. 그대로 담은 블록만
       이어진 deflate 는 그 내용을 압축 없이 담은 항목으로 본다. 또 풀어 보는 한도에 닿으면 끝을 보지
       않고 압축으로 보아, 64MB 로 풀리는 앞머리를 둔 항목 뒤의 PDF 를 보냈다 — 이제 너무 큰 문서다.
+    ★ 11차 — 10차는 한도에 닿으면 늘 너무 큰 문서로 보아, PDF 와 0 으로 찬 70MB 파일을 묶은
+      tar 를 보통 방식으로 담은 0.8MB zip 을 막았다. 이제 아직 풀지 않은 바이트에 PDF 표지가 남을
+      때만 너무 큰 문서다(이미 푼 바이트의 PDF 는 허프만 블록과 섞어 담은 항목과 같다). 빈 블록
+      백만 개를 둔 항목은 블록마다 돌아 요청 하나가 3초 가까이 썼다 — 블록 수에 상한을 둔다.
     """
     candidates = []
     sure = 0
     budget = 2 * len(raw) + 1_000_000
     inflated = 0
+    blocks = [_MAX_STORED_BLOCKS]  # 남은 블록 수 — `_stored_blocks` 가 줄인다
     for start, end in dict.fromkeys(_zip_members(raw)):
         budget -= end - start
         if budget < 0:
@@ -905,7 +916,7 @@ def _stored_pdf_candidates(raw: bytes) -> list[tuple[bytes, frozenset[str]]]:
             if marks is None:
                 continue
             if begin == data:
-                payload = _stored_blocks(scope)
+                payload = _stored_blocks(scope, blocks)
                 if payload is not None:  # 압축 수준 0 — 내용이 바이트에 그대로 있다
                     scope = payload
                     if (marks := _find_pdf_marks(scope, False)) is None:
@@ -923,9 +934,9 @@ def _stored_pdf_candidates(raw: bytes) -> list[tuple[bytes, frozenset[str]]]:
     return sorted(candidates, key=lambda item: item[1] is _UNSURE_PDF_SKIPPED)
 
 
-def _stored_blocks(data: bytes) -> bytes | None:
+def _stored_blocks(data: bytes, blocks: list[int]) -> bytes | None:
     """`data` 가 처음부터 끝까지 그대로 담은 블록(BTYPE 0)만으로 된 deflate 면 그 내용,
-    아니면 None."""
+    아니면 None. 읽은 블록 수를 `blocks[0]` 에서 빼고, 모자라면 너무 큰 문서다(`_TooLarge`)."""
     pieces: list[bytes] = []
     position = 0
     while position < len(data):
@@ -935,6 +946,9 @@ def _stored_blocks(data: bytes) -> bytes | None:
         size, check = struct.unpack_from("<HH", data, position + 1)
         if size ^ 0xFFFF != check or position + 5 + size > len(data):
             return None
+        blocks[0] -= 1
+        if blocks[0] < 0:
+            raise _TooLarge
         pieces.append(data[position + 5 : position + 5 + size])
         position += 5 + size
         if head & 1:  # 마지막 블록
@@ -944,8 +958,10 @@ def _stored_blocks(data: bytes) -> bytes | None:
 
 def _inflated_size(data: bytes, limit: int) -> int | None:
     """`data` 가 처음부터 끝까지 deflate 한 덩어리면 푼 크기, 아니면 None. `limit` 을 넘게 풀리면
-    너무 큰 문서다(`_TooLarge`) — 끝을 보지 않고 압축으로 보면 그 뒤에 둔 PDF 를 놓친다."""
+    끝을 보지 않는다 — 아직 풀지 않은 바이트에 PDF 표지가 있으면 너무 큰 문서(`_TooLarge`. 압축으로
+    보면 그 뒤에 둔 PDF 를 놓친다)이고, 없으면 압축한 것으로 보아 그때까지 푼 크기다."""
     inflater = zlib.decompressobj(-zlib.MAX_WBITS)
+    whole = data
     size = 0
     try:
         while not inflater.eof:
@@ -953,7 +969,10 @@ def _inflated_size(data: bytes, limit: int) -> int | None:
             size += len(chunk)
             data = inflater.unconsumed_tail
             if size > limit:
-                raise _TooLarge
+                rest = whole[max(len(whole) - len(data) - _INFLATE_MARK_OVERLAP, 0) :]
+                if _pdf_signs(rest) is not None:
+                    raise _TooLarge
+                return size
             if not data and not chunk and not inflater.eof:
                 return None  # 덜 끝난 덩어리 — 남은 출력을 한 번 더 꺼내 본 뒤에 판정한다
     except zlib.error:
@@ -2725,6 +2744,7 @@ def _xml_text(
     in_cell_style_names = False  # 서식 파트의 `<cellStyles>` 안
     columns = _ColumnStyles()  # 이 시트의 열 스타일(`<col min max style>`)
     row_style: int | None = None  # 지금 행의 스타일(`<row s customFormat>`)
+    row_or_column = False  # 행 스타일과 열 스타일로 다 그린다(`customFormat` 이 앱마다 다르다)
     column = 0  # 지금 셀의 열(1부터)
     cell_depth = 0  # 셀(`<c>`) 안 — 셀 안의 셀 요소는 무시한다(★ 7차: 바깥 셀의 값을 버렸다)
     spreadsheet_depth = 0  # ODS 셀 안
@@ -2900,11 +2920,18 @@ def _xml_text(
         if formats is not None and name == "row" and not closing and root in _SHEET_ROOTS:
             column = 0
             named = _attributes(attributes)
-            # 리브레오피스처럼 소문자만 참이다(`True` · `T` · `On` 은 거짓 — ★ 10차: 9차는
-            # 소문자로 바꿔 읽어, 리브레오피스가 열 스타일로 그린 전화번호를 행 스타일로만 그렸다)
-            custom = named.get("customFormat", "").strip()
-            custom = custom in ("true", "t", "on") or _leading_integer(custom) != 0
-            row_style = _leading_integer(named["s"]) if custom and "s" in named else None
+            # 엑셀(xsd:boolean)과 리브레오피스가 같게 읽는 값(`1` · `true` · `0` · `false`)만
+            # 한쪽 스타일로 그리고, 다른 값은 행 · 열 스타일로 다 그린다. ★ 10차: 9차는 소문자로
+            # 바꿔 읽어 리브레오피스가 열 스타일로 그린 전화번호(`True`)를 행 스타일로만 그렸다.
+            # ★ 11차: 10차는 앞뒤 공백을 지우고 `-1` 을 거짓 · int32 를 넘는 수를 참으로 읽어,
+            # 리브레오피스와 반대였다(` true` 는 거짓, `-1` 은 참, `4294967297` 은 거짓).
+            custom = named.get("customFormat", "0")
+            row_style = (
+                _leading_integer(named["s"])
+                if custom not in ("0", "false") and "s" in named
+                else None
+            )
+            row_or_column = custom not in ("1", "true")
         if formats is not None and name == "cellxfs" and not self_closing and level == 1:
             in_cell_styles = not closing
             if not closing:
@@ -2955,10 +2982,20 @@ def _xml_text(
                 numeric = cell_type in ("", "n")
                 if text and (numeric or cell_type in ("s", "str", "inlineStr")):
                     formats.seen_cells = True
-                    inherited = None
+                    inherited: tuple[int | None, ...] = (None,)
                     if cell_style is None:  # 행 스타일이 열 스타일보다 앞선다(리브레오피스)
-                        inherited = columns.at(column) if row_style is None else row_style
-                    for shown in formats.render(cell_style, text, numeric, inherited):
+                        if row_style is None:
+                            inherited = (columns.at(column),)
+                        elif row_or_column:  # 앱마다 다르게 읽는 `customFormat`
+                            inherited = (row_style, columns.at(column))
+                        else:
+                            inherited = (row_style,)
+                    drawn = dict.fromkeys(
+                        shown
+                        for style_number in inherited
+                        for shown in formats.render(cell_style, text, numeric, style_number)
+                    )
+                    for shown in drawn:
                         emit(f" {shown}")
             in_cell = False
         elif name == "is" and not self_closing:
