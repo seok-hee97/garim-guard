@@ -764,17 +764,23 @@ def _has_terminal_marks(text: str) -> bool:
     return "\x1b" in text or "\x08" in text or _BARE_CR.search(text) is not None
 
 
-# 같은 줄에서 커서를 왼쪽으로 몇 칸 옮기는 CSI `D` — zsh 가 기록을 되부르며 공통 앞부분 뒤로
-# 돌아갈 때 쓴다. ★ 0.1.6 12차: 11차는 CR · 열 · 위치 이동(`G` · `H` …)도 넣어, 줄을 넘겨 다시
-# 그리는 tmux(`ESC[r;cH ESC[1K CR`) · node(` ESC[1G`) · zsh(` CR ESC[K`) 출력과 CR + 지우기로
-# 나눈 값(`010-1234-\r␛[K5678`)을 놓쳤다(10차는 잡았다).
-_CURSOR_LEFT = re.compile(r"\x1b\[[\x20-\x3f]*+D")
+# 같은 줄에서 커서를 왼쪽으로 몇 칸 옮기는 CSI `D` — zsh 가 기록을 되부르며 공통 앞부분 뒤로 돌아갈
+# 때 쓴다. ★ 0.1.6 12차: 11차는 CR · 열 · 위치 이동(`G` · `H` …)도 넣어, 줄을 넘겨 다시 그리는
+# tmux(`ESC[r;cH ESC[1K CR`) · node(` ESC[1G`) · zsh(` CR ESC[K`) 출력과 CR + 지우기로 나눈 값
+# (`010-1234-\r␛[K5678`)을 놓쳤다(10차는 잡았다). ★ 13차: 매개변수가 숫자뿐인 `D` 만 센다 —
+# `ESC[?1D` · `ESC[ D` 는 터미널이 무시하는데, CR 로 나눈 값 사이에 끼우면 값을 놓쳤다.
+_CURSOR_LEFT = re.compile(r"\x1b\[[0-9]*+D")
 
 
 def moves_cursor_left(text: str) -> bool:
     """커서를 같은 줄 왼쪽으로 옮기는 CSI `D` 가 있는가 — 터미널 보기처럼 JSON 이스케이프
     (`\\u001b`)를 푼 뒤에 본다(★ 0.1.6 11차: asciinema 녹화는 시퀀스를 `\\u001b[9D` 로 적는다)."""
     return _CURSOR_LEFT.search(_unescape_json(text, identity_map(len(text)))[0]) is not None
+
+
+def breaks_line(text: str) -> bool:
+    """줄바꿈이 있는가 — JSON 이스케이프(`\\n`)를 푼 뒤에 본다."""
+    return "\n" in _unescape_json(text, identity_map(len(text)))[0]
 
 
 def draws_in_terminal(text: str) -> bool:
@@ -801,7 +807,8 @@ def normalize(text: str) -> NormalizedBundle:
         # 보기는 `stripped` 로 두어 고엔트로피 시크릿(L-SEC-05)을 받지 않는다. ★ 11차: 커서를
         # 왼쪽으로 옮긴 자리(CSI `D`)를 건너 이어진 개인 식별 번호도 받지 않는다(zsh 의 기록
         # 되부르기 — 파이프라인. ★ 12차: CR · 열 · 위치 이동은 넣지 않는다 — 줄 넘김 다시 그리기를
-        # 놓쳤다).
+        # 놓쳤다. ★ 13차: 줄바꿈을 건너 이어진 숫자 식별 번호도 받지 않는다 — node REPL 의 결과
+        # 미리보기).
         folded_view, stripped_view = terminal
         terminal.append(_without_spaces(folded_view))
         terminal.append(replace(_without_spaces(stripped_view), name="stripped"))

@@ -974,7 +974,12 @@ def _inflated_size(data: bytes, limit: int) -> int | None:
             size += len(chunk)
             data = inflater.unconsumed_tail
             if size > limit:
-                rest = whole[max(len(whole) - len(data) - _INFLATE_MARK_OVERLAP, 0) :]
+                # ★ 0.1.6 13차 재검토 — 한도를 넘는 그 호출에서 덩어리가 끝나면 `unconsumed_tail`
+                #   은 비고 덩어리 뒤의 바이트는 `unused_data` 에 남는다. 그것을 빼고 끝 64바이트만
+                #   보아, 12차의 항목마다 네 배 바닥에서 한도 + 1 로 풀리고 끝나는 덩어리 뒤의
+                #   PDF 를 놓쳤다.
+                left = len(data) + len(inflater.unused_data)
+                rest = whole[max(len(whole) - left - _INFLATE_MARK_OVERLAP, 0) :]
                 if _pdf_signs(rest) is not None:
                     raise _TooLarge
                 return size

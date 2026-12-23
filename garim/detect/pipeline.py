@@ -22,7 +22,13 @@ from garim.detect.rules import (
 from garim.detect.rules.checksum import rrn_date_sex_valid
 from garim.detect.rules.secrets import aws_edge, aws_spaced_run_ends, aws_split_key
 from garim.models import ContentType, Finding, Origin
-from garim.normalize.chain import NormalizedBundle, NormalizedView, moves_cursor_left, normalize
+from garim.normalize.chain import (
+    NormalizedBundle,
+    NormalizedView,
+    breaks_line,
+    moves_cursor_left,
+    normalize,
+)
 from garim.normalize.offsets import to_source_span
 from garim.policy.engine import PolicyEngine
 from garim.segment.chunk import Chunk, chunk_text
@@ -209,6 +215,11 @@ def _structured_key_spans(text: str) -> list[tuple[int, int]]:
     return spans
 
 
+def _is_digit_identifier(finding: Finding) -> bool:
+    """숫자 경계로 끝나는 식별 번호 — 카드 · 전화와 한국 식별 번호."""
+    return finding.code.startswith("L-KR-") or finding.code in ("L-CM-01", "L-CM-02")
+
+
 def _is_pii_finding(finding: Finding) -> bool:
     """Only PII identifiers are noise in a structured/code key.
 
@@ -355,7 +366,10 @@ class DetectionPipeline:
             if (
                 stream == "stripped"
                 and _is_pii_finding(finding)
-                and moves_cursor_left(source_text[source_span[0] : source_span[1]])
+                and (
+                    moves_cursor_left(drawn := source_text[source_span[0] : source_span[1]])
+                    or (_is_digit_identifier(finding) and breaks_line(drawn))
+                )
             ):
                 # ★ 0.1.6 11차 재검토 — 이 보기는 커서 이동을 따르지 않아, zsh 가 기록을 되부르며
                 #   공통 앞부분 뒤로 커서를 되돌리고(`ESC[9D`) 새 꼬리를 그린 출력에서 옛 꼬리와 새
@@ -364,6 +378,10 @@ class DetectionPipeline:
                 #   있는 시퀀스만 지운 보기와 화면 보기(`terminal`)는 그대로 본다. ★ 12차: CR · 열 ·
                 #   위치 이동까지 건너뛰어, 줄을 넘겨 다시 그린 tmux · node · zsh 출력과 CR +
                 #   지우기로 나눈 값(`010-1234-\r␛[K5678`)을 놓쳤다 — 둘은 이 보기에서만 이어진다.
+                #   ★ 13차: 줄바꿈을 건너 이어진 숫자 식별 번호(카드 · 전화 · 한국 식별 번호)도 받지
+                #   않는다 — node REPL 이 지운 결과 미리보기와 다음 줄의 결과(`43200000 …
+                #   \r\r\n43200000`)를 이어 카드로 가렸다. 메일 · IP 는 앞 줄까지 늘어난 한 덩어리가
+                #   그 값을 덮는 유일한 탐지라(tmux 창의 메일) 그대로 받는다.
                 continue
             if stream in {"nospace", "stripped", "detensified"}:
                 # 손실 스트림이다 — 체크섬 없이 형태만 맞은 식별자는 채택하지 않고,

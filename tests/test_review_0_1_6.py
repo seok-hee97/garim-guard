@@ -5603,3 +5603,94 @@ def test_a_value_split_by_a_line_redraw_is_still_found(text: str, code: str, hid
     status, headers, upstream = _send(request)
     assert status == 200 and headers["X-Garim-Verdict"] == "mask"
     assert hidden not in json.loads(upstream.wire[0])["messages"][0]["content"]
+
+
+# ── 0.1.6 13차 재검토 ────────────────────────────────────────────────────────
+
+
+def _deflate_of_zeros(size: int) -> bytes:
+    """0 바이트 `size` 개를 한 덩어리로 끝맺은 deflate."""
+    packer = zlib.compressobj(9, zlib.DEFLATED, -zlib.MAX_WBITS)
+    return packer.compress(bytes(size)) + packer.flush()
+
+
+def test_a_pdf_after_a_deflate_that_ends_just_past_the_limit_is_too_large(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """★ 13차 — 한도를 넘는 그 호출에서 덩어리가 끝나면 덩어리 뒤의 바이트는 `unused_data` 에
+    남는데, 12차는 끝 64바이트만 보아 그 PDF 를 놓쳤다. 공유 한도를 다 쓴 뒤 제 압축 크기의 네 배
+    + 1 로 풀리고 끝나는 덩어리 뒤에 둔 PDF 가 상류로 나갔다(11차 · 10차는 막았다)."""
+    pytest.importorskip("pypdf")
+    pdf = _free_pdf(_shown("Quarterly report"))
+    with pytest.raises(attachments._TooLarge):
+        attachments._inflated_size(_deflate_of_zeros(1 << 16) + pdf + b"\n" * 200, (1 << 16) - 1)
+    monkeypatch.setattr(attachments, "_MAX_MEMBER_INFLATED", 1 << 20)
+    backup = _mixed_deflate(pdf, bytes(8 << 20))
+    total = 4 * (len(pdf) + 200) + 1
+    total += (1 - total) % 4
+    bomb = _deflate_of_zeros(total)
+    report = bomb + pdf + b"\n" * ((total - 1) // 4 - len(bomb) - len(pdf))
+    assert 4 * len(report) + 1 == total
+    raw = _zip_entries(
+        [(b"backup.bin", backup, pdf + bytes(8 << 20)), (b"report.pdf", report, bytes(total))]
+    )
+    with pytest.raises(attachments._TooLarge):
+        attachments._stored_pdf_candidates(raw)
+    status, _, upstream = _send(
+        _file_request("data:application/zip;base64," + base64.b64encode(raw).decode())
+    )
+    assert status == 400 and upstream.wire == []
+
+
+_NODE_RESULT = (
+    _ESCAPE
+    + "[3G(86400 * 500)\r\n"
+    + _ESCAPE
+    + "[90m43200000"
+    + _ESCAPE
+    + "[39m"
+    + _ESCAPE
+    + "[16G"
+    + _ESCAPE
+    + "[1A"
+    + _ESCAPE
+    + "[1B"
+    + _ESCAPE
+    + "[2K"
+    + _ESCAPE
+    + "[1A\r\r\n"
+    + _ESCAPE
+    + "[33m43200000"
+    + _ESCAPE
+    + "[39m\r\n"
+)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [_NODE_RESULT, json.dumps([0.5, "o", _NODE_RESULT])],
+    ids=["node-repl", "asciinema"],
+)
+def test_a_result_drawn_under_its_erased_preview_is_not_joined(text: str) -> None:
+    """★ 13차 — node REPL 은 입력 아래에 결과 미리보기를 그렸다가 지우고(`ESC[1A ESC[2K`) 다음
+    줄에 결과를 찍는다. 12차는 시퀀스만 지운 보기에서 미리보기와 결과의 숫자를 줄 너머로 이어
+    카드로 가렸다(8자리 결과의 약 8%, 10차도 그랬고 11차는 받았다)."""
+    result = Inspector().check([Segment(text, origin="user")], mode="interactive")
+    assert result.verdict == "allow", result.leaks
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "전화 010-1234-\r" + _ESCAPE + "[K" + _ESCAPE + "[?1D5678",
+        "전화 010-1234-\r" + _ESCAPE + "[K" + _ESCAPE + "[ D5678",
+    ],
+    ids=["private-marker", "intermediate-byte"],
+)
+def test_a_cursor_left_the_terminal_ignores_does_not_hide_a_value(text: str) -> None:
+    """★ 13차 — 12차는 매개변수에 사설 표지 · 중간 바이트가 붙어 터미널이 무시하는 `D` 도 왼쪽
+    이동으로 세어, CR + 지우기로 나눈 값 사이에 그것 하나만 끼워도 값을 놓쳤다."""
+    for policy in (None, "strict"):
+        result = Inspector(policy).check([Segment(text, origin="user")], mode="interactive")
+        assert result.verdict == "mask", (policy, result.leaks)
+        assert any(finding.code == "L-CM-02" for finding in result.leaks), result.leaks
