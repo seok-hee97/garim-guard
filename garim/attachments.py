@@ -29,6 +29,7 @@ import io
 import itertools
 import json
 import re
+import struct
 import subprocess
 import sys
 import time
@@ -868,8 +869,10 @@ _STORED_PDF_SKIPPED = frozenset({"no_text"})
 _UNSURE_PDF_SKIPPED = frozenset({"unreadable", "no_text"})
 
 
-# 압축한 항목인지 풀어 보는 양(항목 모두를 합쳐) — 넘게 풀리면 진짜 압축으로 본다.
-_MAX_INFLATED = 64 * 1024 * 1024
+# 압축한 항목인지 풀어 보는 양(항목 모두를 합쳐) — 넘으면 너무 큰 문서다. ★ 10차: 9차는 이
+# 상수를 글로 읽히는 PDF 스트림 상한과 같은 이름(`_MAX_INFLATED`)으로 두어, 그 상한이 1MB 에서
+# 64MB 가 됐다.
+_MAX_MEMBER_INFLATED = 64 * 1024 * 1024
 
 
 def _stored_pdf_candidates(raw: bytes) -> list[tuple[bytes, frozenset[str]]]:
@@ -880,6 +883,10 @@ def _stored_pdf_candidates(raw: bytes) -> list[tuple[bytes, frozenset[str]]]:
       바이트에도 머리와 객체가 보인다. 압축 방식을 보지 않자 그런 PDF 를 깨진 PDF 로 읽어 평범한 zip
       이 막혔다. 끝까지 풀리는 항목은 압축한 것이다. 같은 로컬 헤더를 가리키는 항목 수천 개는 항목
       마다 바이트를 베껴 훑었다 — 겹친 항목은 zip 이 아니므로 훑는 양을 묶는다.
+    ★ 10차 — 9차는 압축 수준 0(`ditto -k --zlibCompressionLevel 0` · zipfile `compresslevel=0`)의
+      deflate 도 끝까지 풀린다고 빼, 바이트에 그대로 드러난 깨진 PDF 를 보냈다. 그대로 담은 블록만
+      이어진 deflate 는 그 내용을 압축 없이 담은 항목으로 본다. 또 풀어 보는 한도에 닿으면 끝을 보지
+      않고 압축으로 보아, 64MB 로 풀리는 앞머리를 둔 항목 뒤의 PDF 를 보냈다 — 이제 너무 큰 문서다.
     """
     candidates = []
     sure = 0
@@ -898,10 +905,16 @@ def _stored_pdf_candidates(raw: bytes) -> list[tuple[bytes, frozenset[str]]]:
             if marks is None:
                 continue
             if begin == data:
-                size = _inflated_size(scope, _MAX_INFLATED - inflated)
-                if size is not None:
-                    inflated += size
-                    continue
+                payload = _stored_blocks(scope)
+                if payload is not None:  # 압축 수준 0 — 내용이 바이트에 그대로 있다
+                    scope = payload
+                    if (marks := _find_pdf_marks(scope, False)) is None:
+                        continue
+                else:
+                    size = _inflated_size(scope, _MAX_MEMBER_INFLATED - inflated)
+                    if size is not None:
+                        inflated += size
+                        continue
             sure += marks.sure
             skipped = _STORED_PDF_SKIPPED if marks.sure else _UNSURE_PDF_SKIPPED
             candidates.append((scope, skipped))
@@ -910,20 +923,39 @@ def _stored_pdf_candidates(raw: bytes) -> list[tuple[bytes, frozenset[str]]]:
     return sorted(candidates, key=lambda item: item[1] is _UNSURE_PDF_SKIPPED)
 
 
+def _stored_blocks(data: bytes) -> bytes | None:
+    """`data` 가 처음부터 끝까지 그대로 담은 블록(BTYPE 0)만으로 된 deflate 면 그 내용,
+    아니면 None."""
+    pieces: list[bytes] = []
+    position = 0
+    while position < len(data):
+        head = data[position]
+        if head & 0b110 or position + 5 > len(data):
+            return None  # 허프만 블록 — 내용이 바이트에 드러나지 않는다
+        size, check = struct.unpack_from("<HH", data, position + 1)
+        if size ^ 0xFFFF != check or position + 5 + size > len(data):
+            return None
+        pieces.append(data[position + 5 : position + 5 + size])
+        position += 5 + size
+        if head & 1:  # 마지막 블록
+            return b"".join(pieces) if position == len(data) else None
+    return None
+
+
 def _inflated_size(data: bytes, limit: int) -> int | None:
-    """`data` 가 처음부터 끝까지 deflate 한 덩어리면 푼 크기, 아니면 None. `limit`(적어도 64KB)을
-    넘게 풀리면 거기서 멈추고 압축으로 본다."""
+    """`data` 가 처음부터 끝까지 deflate 한 덩어리면 푼 크기, 아니면 None. `limit` 을 넘게 풀리면
+    너무 큰 문서다(`_TooLarge`) — 끝을 보지 않고 압축으로 보면 그 뒤에 둔 PDF 를 놓친다."""
     inflater = zlib.decompressobj(-zlib.MAX_WBITS)
-    limit = max(limit, 1 << 16)
     size = 0
     try:
         while not inflater.eof:
-            size += len(inflater.decompress(data, min(1 << 20, limit - size)))
+            chunk = inflater.decompress(data, min(1 << 20, max(limit - size, 0) + 1))
+            size += len(chunk)
             data = inflater.unconsumed_tail
-            if size >= limit:
-                return size
-            if not data and not inflater.eof:
-                return None  # 덜 끝난 덩어리
+            if size > limit:
+                raise _TooLarge
+            if not data and not chunk and not inflater.eof:
+                return None  # 덜 끝난 덩어리 — 남은 출력을 한 번 더 꺼내 본 뒤에 판정한다
     except zlib.error:
         return None
     return None if inflater.unused_data else size
@@ -2086,8 +2118,9 @@ class _CellFormats:
     다른 파트보다 먼저 읽는다. 셀이 어느 서식으로 그려질지는 프로그램마다 다르게 읽을 수 있는 것을
     모두 따른다 — 서식 파트마다, `<cellXfs>` 를 목록마다 따로 · 마크업 호환 갈래마다 이어 붙여서,
     서식이 없는 스타일은 바탕 스타일(`xfId`)과 기본 스타일(`<cellStyles>` 의 `builtinId=0`)로,
-    번호가 범위 밖이면 첫 스타일로, 번호가 없는 셀은 스타일 0 · 기본 스타일 · 그 셀의 행 · 열
-    스타일로. 조건부 서식은 모든 셀에 그린다. 확장(`extLst`) 안의 것은 엑셀이 서식으로 쓰지 않는다.
+    번호가 범위 밖이면 첫 스타일로, 번호가 없는 셀은 스타일 0 · 기본 스타일 · 그 셀의 행 스타일
+    (없으면 열 스타일)로. 조건부 서식은 모든 셀에 그린다. 확장(`extLst`) 안의 것은 엑셀이 서식으로
+    쓰지 않는다.
     서식 목록 안의 마크업 호환(`mc:Choice`)과 이어 붙일 갈래를 정할 수 없는 것은 읽지 못한 문서다.
 
     ★ 0.1.6 5차 재검토 — 아무 파트의 `<numFmt>` · `<cellXfs>` 나 모아서, 서식 파트보다 앞에 정렬되는
@@ -2161,8 +2194,8 @@ class _CellFormats:
         numeric: bool,
         inherited: int | None = None,
     ) -> list[str]:
-        """셀이 보여 줄 수 있는 글 — `style` 이 없는 셀은 그 행 · 열의 스타일(`inherited`)로도
-        그린다."""
+        """셀이 보여 줄 수 있는 글 — `style` 이 없는 셀은 그 행의 스타일(없으면 열의 스타일,
+        `inherited`)로도 그린다."""
         shown: list[str] = []
         for part in self.parts:
             for code in part.codes_for(style, inherited):
@@ -2263,7 +2296,7 @@ class _StylePart:
 
     def codes_for(self, style: int | None, inherited: int | None) -> tuple[str, ...]:
         """셀 스타일이 가리킬 수 있는 서식들. `style` 이 None 이면 번호가 없는 셀이고, `inherited`
-        는 그 셀의 행 · 열에 건 스타일이다."""
+        는 그 셀의 행에 건 스타일(없으면 열에 건 스타일)이다."""
         key = (style, inherited if style is None else None)
         resolved = self._resolved.get(key)
         if resolved is None:
@@ -2315,7 +2348,8 @@ class _StylePart:
 # 셀을 그리는 시트 파트의 뿌리 — `customXml` 의 `<col>` · `<row>` 는 시트가 아니다.
 _SHEET_ROOTS = frozenset({"worksheet", "macrosheet", "dialogsheet"})
 _CELL_COLUMN = re.compile(r"\s*+\$?([A-Za-z]{1,3})\$?[0-9]")
-# ODS 셀 하나의 값 속성 — 셀 글을 값마다 견주므로 수를 묶는다(XML 은 같은 속성을 두 번 두지 못한다).
+# ODS 셀 하나의 값 속성 — 셀 글을 값마다 견주므로 수를 묶는다(XML 은 같은 이름의 속성을 두 번 두지
+# 못하지만, 접두사만 다른 `a:value` · `b:value` 는 둘 수 있다 — 리브레오피스가 쓰는 값은 몇 개다).
 _MAX_CELL_VALUES = 16
 
 
@@ -2334,7 +2368,11 @@ class _ColumnStyles:
     ★ 0.1.6 9차 재검토 — 8차는 `min` · `max` 를 보지 않고 시트의 모든 열 스타일을 모든 셀에 그려,
       전화번호 서식을 건 열이 하나 있으면 다른 열의 주문번호가 전화번호로 막히고 글이 두 배가 됐다.
       `<col>` 과 셀을 번갈아 두면 그때마다 다시 모아 시간 · 메모리가 제곱으로 늘었다. 셀 뒤의
-      `<col>` 과 겹친 `<col>` 은 엑셀이 열지 못하는 시트라 읽지 못한 문서로 본다.
+      `<col>` 과 스타일이 다른 `<col>` 이 겹친 시트는 엑셀이 열지 못하는 시트라 읽지 못한 문서로
+      본다.
+    ★ 10차 — 9차는 이웃한 범위끼리만 겹침을 보고 마지막으로 시작한 범위만 찾아, 같은 스타일로
+      겹친 `<col min=1 max=10>` · `<col min=2 max=2>` 뒤의 E 열 셀을 그리지 않았다(리브레오피스는
+      그린다). 같은 스타일의 겹침은 합치고, 다른 스타일은 앞의 어느 범위와 겹쳐도 읽지 못한 문서다.
     """
 
     __slots__ = ("_ranges", "_starts")
@@ -2355,11 +2393,16 @@ class _ColumnStyles:
 
     def at(self, column: int) -> int | None:
         if self._starts is None:
-            self._ranges.sort()
-            for before, after in itertools.pairwise(self._ranges):
-                if after[0] <= before[1] and after[2] != before[2]:
-                    raise _Malformed
-            self._starts = [first for first, _, _ in self._ranges]
+            merged: list[tuple[int, int, int]] = []
+            for first, last, style in sorted(self._ranges):
+                if merged and first <= merged[-1][1]:  # 앞에서 합친 범위(끝까지 이어진)와 겹친다
+                    if style != merged[-1][2]:
+                        raise _Malformed
+                    merged[-1] = (merged[-1][0], max(last, merged[-1][1]), style)
+                else:
+                    merged.append((first, last, style))
+            self._ranges = merged
+            self._starts = [first for first, _, _ in merged]
         index = bisect.bisect_right(self._starts, column) - 1
         if index < 0 or column > self._ranges[index][1]:
             return None
@@ -2857,7 +2900,9 @@ def _xml_text(
         if formats is not None and name == "row" and not closing and root in _SHEET_ROOTS:
             column = 0
             named = _attributes(attributes)
-            custom = named.get("customFormat", "").strip().lower()
+            # 리브레오피스처럼 소문자만 참이다(`True` · `T` · `On` 은 거짓 — ★ 10차: 9차는
+            # 소문자로 바꿔 읽어, 리브레오피스가 열 스타일로 그린 전화번호를 행 스타일로만 그렸다)
+            custom = named.get("customFormat", "").strip()
             custom = custom in ("true", "t", "on") or _leading_integer(custom) != 0
             row_style = _leading_integer(named["s"]) if custom and "s" in named else None
         if formats is not None and name == "cellxfs" and not self_closing and level == 1:

@@ -129,7 +129,11 @@ def _pem_span(text: str, match: re.Match[str]) -> tuple[int, int]:
 # ★ 0.1.6 8차 — 7차는 띄어 쓴 글자만인 키 옆에 띄어 쓴 글자가 하나만 있어도 머리말로 보아(`K E Y
 #   A K I A …`) 놓쳤고, 크기가 다른 세 조각 이상으로 띄운 키(`AKIA 2E0A8F3B 244C9986`, 0.1.5 는
 #   잡았다)와 `①` · `²` 에 붙은 키도 놓쳤다. 낱말 사이가 글자 사이보다 넓으면 경계고, 가운데
-#   조각마다 네 자 이상에 글자와 숫자가 섞이고 끝 조각도 섞였거나 숫자만 · 두 자 이하면 키다.
+#   조각마다 글자와 숫자가 섞이면 크기와 상관없이 키다.
+# ★ 0.1.6 9차 · 10차 — 9차는 가운데 조각마다 네 자를 요구해 분기 표(`ASIA H1 H2 FY23 …`)는 막지 않게
+#   됐지만 `AKIA 2E 0A8F3B244C9986` 처럼 짧은 조각이 든 키(0.1.5 · 8차는 잡았다)를 놓쳤다. 이제
+#   가운데 조각이 모두 네 자 이상의 글자 + 숫자이거나, 첫 조각 뒤에 다섯 자 이상인 조각이 하나는
+#   있고 가운데 조각에 글자만인 것이 없으면 키다.
 _AWS_KEY = re.compile(r"(?:AKIA|ASIA)[A-Z0-9]{16}")
 _AWS_ESCAPE = re.compile(r"[%=][0-9A-F]{2}")
 
@@ -188,14 +192,16 @@ def aws_split_key(piece: str, *, digits: bool) -> bool:
 
     받는 꼴: 띄어 쓴 키(`A K I A …`). 숫자가 든 키는 같은 길이로 셋 이상 묶은 키(`AKIA 2E0A 8F3B
     …`, 끝 묶음은 길이가 달라도 된다), 두 조각으로 띄운 키(`AKIA 2E0A8F3B244C9986`), 가운데
-    묶음이 모두 네 자 이상의 글자 + 숫자이고 끝 묶음도 섞였거나 숫자만 · 두 자 이하인 키(`AKIA
-    2E0A8F3B 244C9986`), 줄을 바꿔 넷 줄까지 접은 키(가운데 줄들의 길이가 같다)도. 숫자만인
-    묶음이 둘 이상(3자 이상)이거나 하나라도 열 자 이상이면 표 · 번호(`ASIA 1200 1350 1420 1600` ·
-    `ASIA 1234567890123456`)다. 낱말이 이어진 글(`ASIAANKUULUVAT APPLEN` · `ASIA 2024 ANNUAL
-    REPORT`)과 글자만인 묶음(`ASIA EAST WEST NEWS DESK`)은 키가 아니다.
+    묶음이 모두 네 자 이상의 글자 + 숫자이거나(`AKIA2E0A 8F3B 244C 9986`) 첫 묶음 뒤에 다섯 자
+    이상인 묶음이 있고 가운데 묶음이 글자 + 숫자 · 숫자만이며(`AKIA 2E 0A8F3B244C9986`), 끝 묶음도
+    섞였거나 숫자만 · 두 자 이하인 키, 줄을 바꿔 넷 줄까지 접은 키(가운데 줄들의 길이가 같다)도.
+    숫자만인 묶음이 둘 이상(3자 이상)이거나 하나라도 열 자 이상이면 표 · 번호(`ASIA 1200 1350
+    1420 1600` · `ASIA 1234567890123456`)다. 낱말이 이어진 글(`ASIAANKUULUVAT APPLEN` · `ASIA 2024
+    ANNUAL REPORT`)과 글자만인 묶음(`ASIA EAST WEST NEWS DESK`)은 키가 아니다.
 
     ★ 0.1.6 9차 재검토 — 8차는 섞인 묶음의 크기를 보지 않아 분기 표(`ASIA H1 H2 FY23 H1 H2
-      FY24`)를 키로 잡았다.
+      FY24`)를 키로 잡았다. 표의 묶음은 모두 네 자 이하다. ★ 10차: 9차는 가운데 묶음마다 네 자를
+      요구해 짧은 묶음이 든 키를 놓쳤다.
     """
     chunks = piece.split()
     if len(chunks) == 1:
@@ -212,18 +218,18 @@ def aws_split_key(piece: str, *, digits: bool) -> bool:
         return True
     if len(chunks) == 2:
         return True
-    last = chunks[-1]
-    if all(len(chunk) >= 4 and _mixed(chunk) for chunk in chunks[1:-1]) and (
-        _mixed(last) or last.isdigit() or len(last) <= 2
-    ):
+    last, middle = chunks[-1], chunks[1:-1]
+    even = all(len(chunk) >= 4 and _mixed(chunk) for chunk in middle)  # `AKIA2E0A 8F3B 244C 9986`
+    long = max(len(chunk) for chunk in chunks[1:]) >= 5 and not any(c.isalpha() for c in middle)
+    if (even or long) and (_mixed(last) or last.isdigit() or len(last) <= 2):
         return True
     gaps = re.findall(r"\s+", piece.strip())
-    middle = {len(chunk) for chunk in chunks[1:-1]}
+    sizes = {len(chunk) for chunk in middle}
     return (
         len(chunks) <= 4
         and all(_AWS_BREAK.search(gap) for gap in gaps)
-        and len(middle) == 1
-        and len(chunks[-1]) <= min(middle)
+        and len(sizes) == 1
+        and len(last) <= min(sizes)
     )
 
 

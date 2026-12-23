@@ -5153,10 +5153,14 @@ def test_a_zip_of_compressed_pdfs_is_not_a_broken_pdf() -> None:
     noise = random.Random(9).randbytes(60_000)
     pdf = _free_pdf(_shown("Quarterly report"), extra=(_stream(noise, compress=False), _picture()))
     head, tail = pdf[:400], pdf[400:]
-    packer = zlib.compressobj(0, zlib.DEFLATED, -zlib.MAX_WBITS)
-    body = packer.compress(head) + packer.flush(zlib.Z_FULL_FLUSH)
-    body += packer.compress(tail) + packer.flush()
+    # 머리는 그대로 담은 블록, 나머지는 허프만 블록인 한 덩어리 — FULL_FLUSH 뒤라 이어 붙일 수 있다
+    # (★ 10차: 9차는 끝까지 압축 수준 0 으로 흉내 냈는데, 그런 항목은 바이트에 내용이 그대로 있다)
+    stored = zlib.compressobj(0, zlib.DEFLATED, -zlib.MAX_WBITS)
+    body = stored.compress(head) + stored.flush(zlib.Z_FULL_FLUSH)
+    packed = zlib.compressobj(9, zlib.DEFLATED, -zlib.MAX_WBITS)
+    body += packed.compress(tail) + packed.flush()
     assert b"%PDF-" in body and attachments._inflated_size(body, 10**6) == len(pdf)
+    assert attachments._stored_blocks(body) is None
     local = _zip_entry(b"report.pdf", body, pdf)
     assert zipfile.ZipFile(io.BytesIO(local)).read("report.pdf") == pdf
     assert attachments._stored_pdf_candidates(local) == []
@@ -5203,3 +5207,167 @@ def test_ordinary_headings_and_progress_lines_are_let_through(text: str) -> None
     """★ 9차 — 8차가 AWS 키의 띄어 쓴 꼴을 넓히며 세로로 쓴 머리말과 분기 표를 키로, 지운 진행
     줄까지 이어 붙이며 `token 47% 3902/9999` 를 고엔트로피 시크릿으로 잡았다."""
     assert Inspector().check([Segment(text, origin="user")], mode="interactive").verdict == "allow"
+
+
+# ── 0.1.6 10차 재검토 ────────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    ("text", "verdict", "code", "hidden"),
+    [
+        ("전화 0 1 0 - 1 2 3 4" + _ESCAPE + "[1K - 5 6 7 8", "mask", "L-CM-02", "5 6 7 8"),
+        ("카드 4 1 1 1 1 1 1 1" + _ESCAPE + "[1K 1 1 1 1 1 1 1 1", "mask", "L-CM-01", "1 1 1 1 1"),
+        (
+            "key sk-proj-Ab3dEf6hIj9k" + _ESCAPE + "[1K LmN0pQrStUvWxYz12345",
+            "block",
+            "L-SEC-01",
+            "",
+        ),
+        (
+            "key sk-proj-Ab3dEf6hIj9k" + _ESCAPE + "[m\nLmN0pQrStUvWxYz12345\r" + _ESCAPE + "[K",
+            "block",
+            "L-SEC-01",
+            "",
+        ),
+    ],
+    ids=["phone", "card", "openai-key", "openai-key-two-lines"],
+)
+def test_values_split_around_an_erase_are_found(
+    text: str, verdict: str, code: str, hidden: str
+) -> None:
+    """★ 10차 — 9차는 지운 글을 이어 본 보기에서 AWS 키만 받아, 한 줄 지우기(`ESC[1K`)로 앞을
+    지운 값을 놓쳤다(8차는 잡았다). 상류는 지운 글까지 그대로 읽는다."""
+    result = Inspector().check([Segment(text, origin="user")], mode="interactive")
+    assert result.verdict == verdict
+    found = [finding for finding in result.leaks if finding.code == code]
+    assert found and all("A-KO-05" in finding.evasion for finding in found)
+    request = {"model": "x", "messages": [{"role": "user", "content": text}]}
+    status, headers, upstream = _send(request)
+    if verdict == "block":
+        assert status == 400 and upstream.wire == []
+    else:
+        assert status == 200 and headers["X-Garim-Verdict"] == "mask"
+        assert hidden not in json.loads(upstream.wire[0])["messages"][0]["content"]
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        "AKIA 2E 0A8F3B244C9986",
+        "AKIA 2E0 A8F3B244C9986",
+        "AKIA2E0 A8F 3B244C9986",
+        "AKIA 2E0A8F 3B2 44C9986",
+        "AKIA 2E 0A 8F 3B244C9986",
+        "AKIA 2E0A 8F3 B244C9986",
+        "ASIA7Q3Z K2M 9X4LP8R6T",
+        "AKIA 2 E0A8F3B244C9986",
+        "AKIA 2E0A8F3B 24 4C9986",
+        "AKIA2E0A8F3B\n244\nC9986",
+    ],
+)
+def test_aws_keys_split_around_short_chunks_are_keys(key: str) -> None:
+    """★ 10차 — 9차는 가운데 묶음마다 네 자를 요구해 짧은 묶음이 든 키를 놓쳤다(0.1.5 는 잡았다).
+    가운데 숫자만인 묶음 · 줄로 나눈 키는 7차부터 놓쳤다."""
+    text = f"aws_access_key_id = {key}\n"
+    result = Inspector().check([Segment(text, origin="user")], mode="interactive")
+    assert result.verdict == "block"
+    assert any(finding.code == "L-SEC-01" for finding in result.leaks)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "REGION: ASIA Q1 Q2 Q3 Q4 Q1 Q2 Q3 Q4\n",
+        "ASIA Q1 Q2 Q3 Q4 FY24 Q1 Q2\nJapan 1 2 3 4 5 6 7\n",
+        "ASIA 1A 2B 1C 2D 1E 2F 1G 2H\n",
+        "ASIA\nQ1\nQ2\nQ3\nQ4\nQ1\nQ2\nQ3\nQ4\n",
+        "ASIA S24 S25 A55 A35 M15 5\n",
+        "ASIA K1 J2 C3 S4 T5 A6 B7 C8\n",
+        "| ASIA | H1 | H2 | FY23 | H1 | H2 | FY24 |\n",
+    ],
+    ids=["quarters", "quarters-fy", "groups", "vertical", "models", "codes", "pivot"],
+)
+def test_tables_of_short_codes_are_not_keys(text: str) -> None:
+    """★ 10차 — 다섯 자 넘는 묶음이 없는 표는 9차처럼 키가 아니다."""
+    assert Inspector().check([Segment(text, origin="user")], mode="interactive").verdict == "allow"
+
+
+def _level_zero_zip(pdf: bytes) -> bytes:
+    """`ditto -k --zlibCompressionLevel 0` 처럼 압축 수준 0 의 deflate 로 담은 zip."""
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED, compresslevel=0) as archive:
+        archive.writestr("report.pdf", pdf)
+    return buffer.getvalue()
+
+
+def _deep_array_pdf(text: str) -> bytes:
+    """pypdf 는 깊은 배열에서 멈추고 poppler 는 그리는 PDF."""
+    return _free_pdf(
+        _shown(text), extra=(_picture(),), page=b"/Junk " + b"[" * 600 + b"]" * 600 + b" "
+    )
+
+
+def test_a_level_zero_deflated_pdf_is_read_like_a_stored_one() -> None:
+    """★ 10차 — 9차는 압축 수준 0 의 deflate 도 끝까지 풀린다고 빼, 바이트에 그대로 드러난 깨진
+    PDF(poppler 는 zip 바이트로 전화번호를 그린다)를 보냈다(8차 · 0.1.5 는 막았다)."""
+    pytest.importorskip("pypdf")
+    broken = _deep_array_pdf(PHONE)
+    assert attachments._pdf(broken, 10**5).reason == "unreadable"
+    _assert_blocked(_level_zero_zip(broken), "application/zip")
+    extraction = extract_document(_level_zero_zip(_free_pdf(_shown("Quarterly report"))))
+    assert extraction is not None and "Quarterly report" in (extraction.text or "")
+
+
+def test_a_member_that_inflates_past_the_limit_is_too_large(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """★ 10차 — 9차는 풀어 보는 한도에 닿으면 끝을 보지 않고 압축으로 보아, 64MB 로 풀리는 앞머리
+    (65KB) 뒤에 둔 PDF 를 보냈다."""
+    pytest.importorskip("pypdf")
+    monkeypatch.setattr(attachments, "_MAX_MEMBER_INFLATED", 1 << 20)
+    packer = zlib.compressobj(9, zlib.DEFLATED, -zlib.MAX_WBITS)
+    body = packer.compress(bytes(2 << 20)) + packer.flush(zlib.Z_SYNC_FLUSH)
+    body += _deep_array_pdf(PHONE)
+    raw = _zip_entry(b"a.pdf", body, body, method=0)
+    extraction = extract_document(raw)
+    assert extraction is not None and extraction.reason == "too_large"
+    _assert_blocked(raw, "application/zip")
+
+
+def test_text_pdf_streams_are_still_inflated_up_to_one_megabyte() -> None:
+    """★ 10차 — 9차의 zip 항목 상한이 글로 읽히는 PDF 스트림 상한과 이름이 같아, 그 상한을 1MB 에서
+    64MB 로 바꿨다(7.5MB 요청 하나가 1.9초에서 25.7초)."""
+    assert attachments._MAX_INFLATED == 1 << 20
+    assert attachments._MAX_MEMBER_INFLATED == 64 << 20
+
+
+@pytest.mark.parametrize(
+    "columns",
+    [
+        '<cols><col min="1" max="10" style="1"/><col min="2" max="2" style="1"/></cols>',
+        '<cols><col min="2" max="2" style="1"/><col min="1" max="10" style="1"/></cols>',
+    ],
+    ids=["wide-first", "narrow-first"],
+)
+def test_a_cell_inside_overlapping_columns_of_one_style_is_drawn(columns: str) -> None:
+    """★ 10차 — 9차는 마지막으로 시작한 범위만 찾아, 같은 스타일로 겹친 넓은 범위의 E 열 셀을
+    그리지 않았다(리브레오피스는 그린다)."""
+    _assert_blocked(_sheet(columns, '<row r="1"><c r="E1"><v>1012345678</v></c></row>'), _XLSX)
+
+
+def test_columns_of_different_styles_that_overlap_anywhere_are_unreadable() -> None:
+    """★ 10차 — 9차는 이웃한 범위끼리만 겹침을 보았다."""
+    columns = (
+        '<cols><col min="1" max="10" style="1"/><col min="2" max="3" style="1"/>'
+        '<col min="5" max="5" style="0"/></cols>'
+    )
+    extraction = extract_document(_sheet(columns, '<row r="1"><c r="E1"><v>7</v></c></row>'))
+    assert extraction is not None and extraction.reason == "unreadable"
+
+
+@pytest.mark.parametrize("value", ["True", "TRUE", "T", "On"])
+def test_custom_format_is_read_like_libreoffice(value: str) -> None:
+    """★ 10차 — 리브레오피스는 소문자 `true` · `t` · `on` 과 0 아닌 수만 참으로 읽는다. 9차는
+    소문자로 바꿔 읽어, 리브레오피스가 열 스타일로 그린 전화번호를 행 스타일로만 그렸다."""
+    rows = f'<row r="1" s="0" customFormat="{value}"><c r="B1"><v>1012345678</v></c></row>'
+    _assert_blocked(_sheet(_PHONE_COLUMN, rows), _XLSX)

@@ -12,7 +12,7 @@ from garim.models import Finding
 # 코드 → 판정 모드. `PolicyEngine.mode_for` 가 이 모양이다.
 ModeResolver = Callable[[str], str]
 
-_STREAM_ORDER = {"raw": 0, "norm": 1, "nospace": 2, "base64": 3, "hex": 3, "l1": 4}
+_STREAM_ORDER = {"raw": 0, "norm": 1, "nospace": 2, "stripped": 2, "base64": 3, "hex": 3, "l1": 4}
 # 글자를 지워 원문과 경계가 어긋나는 스트림 — 공백 제거 · 된소리 되돌림.
 _LOSSY_STREAMS = frozenset({"nospace", "stripped", "detensified"})
 

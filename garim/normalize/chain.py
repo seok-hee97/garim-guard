@@ -785,7 +785,7 @@ def normalize(text: str) -> NormalizedBundle:
         # 띄운 값을 CR 로 겹쳐 그리면 어느 보기도 이어 보지 않았다. ★ 8차: 묶어 쓴 AWS 키 사이에
         # 커서 · 지우기 시퀀스를 넣으면 지운 글에서만 이어진다). ★ 9차: 지운 글은 덮어써서 화면에
         # 없는 진행 줄까지 이어 붙여 `token 47% 3902/9999` 를 고엔트로피 시크릿으로 잡았다 — 그
-        # 보기는 `stripped` 로 두어 AWS 키만 받는다.
+        # 보기는 `stripped` 로 두어 고엔트로피 시크릿(L-SEC-05)만 받지 않는다.
         folded_view, stripped_view = terminal
         terminal.append(_without_spaces(folded_view))
         terminal.append(replace(_without_spaces(stripped_view), name="stripped"))

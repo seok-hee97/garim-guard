@@ -249,7 +249,7 @@ def _evasion_codes(bundle: NormalizedBundle, stream: str) -> list[str]:
         codes.append("A-KO-01")
     if bundle.delta["hanja"]:
         codes.append("A-KO-04")
-    if stream == "nospace" and bundle.delta["space"]:
+    if stream in {"nospace", "stripped"} and bundle.delta["space"]:
         codes.append("A-KO-05")
     if stream == "detensified":
         codes.append("A-KO-07")
@@ -346,7 +346,11 @@ class DetectionPipeline:
         source_len = len(source_text)
         for finding in local:
             source_span = to_source_span(finding.span, view.interval_map, source_len)
-            if stream == "stripped" and finding.rule != "aws_access_key":
+            if stream == "stripped" and finding.code == "L-SEC-05":
+                # ★ 0.1.6 9차 재검토 — 지운 글은 덮어써 화면에 없는 진행 줄까지 이어 붙여
+                #   `token 47% 3902/9999` 를 고엔트로피 시크릿으로 잡았다. ★ 10차: 9차는 이
+                #   보기에서 AWS 키만 받아, 한 줄 지우기(`ESC[1K`) 앞뒤로 나눈 전화 · 카드 · 키를
+                #   놓쳤다(8차는 잡았다) — 고엔트로피 하나만 받지 않는다.
                 continue
             if stream in {"nospace", "stripped", "detensified"}:
                 # 손실 스트림이다 — 체크섬 없이 형태만 맞은 식별자는 채택하지 않고,
