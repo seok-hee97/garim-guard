@@ -1,6 +1,6 @@
 # 가림 구현 현황
 
-> 기준일: 2026-12-25 — R1 배포 · R2 판정(불채택) · GitHub · HF 공개 · PyPI `garim-guard` 0.2.0 (이전 판 2026-12-23)
+> 기준일: 2026-12-26 — R1 배포 · R2 판정(불채택) · GitHub · HF 공개 · PyPI `garim-guard` 0.3.0 (이전 판 2026-12-25)
 > 범위: 고정 자산 준비와 로컬 교사 추론을 포함한 현재 구현·실행 상태
 
 이 문서는 [DESIGN.md](DESIGN.md)의 기획을 현재 저장소 코드에 대응시킨 실행 현황이다.
@@ -29,6 +29,7 @@
 | 평가 하네스 | **H1·H2·S4·8f·축(a)·지연·13b 완료** | `bench/` — attack_eval · leak_eval · ko_guardrail · tab · cred_data · type_eval · real_fpr · latency · presidio_baseline · secret_baselines · mask_quality | 코퍼스 수집 확대, Gemini 팔, 학습 ONNX 실측 |
 | 로컬 프록시(§8.1-17) | **구현 완료** | OpenAI 호환 `garim proxy`, 차단 미전달, 돌아오는 길 복원, **스트리밍은 모아서 복원한 뒤 SSE**(실모델 확인, `--refuse-streaming` 선택), 엄격 프로필(`garim/policy/profiles/strict.yaml`(`--policy strict`)), **`tool_calls` 인자 검사·복원**, **그 밖의 요청 필드 검사**(`tools` 설명 · `prediction` · `user` · 메시지 `name`, 2026-10-28), 상류 오류 본문 전달, `--upstream-timeout`, **실모델 전 구간 통과**(`bench/proxy_e2e.py`, 로컬 Gemma 상류) | Gemini 상류 실호출(유료 키) |
 | 운영 표면 · 게이트웨이 연동 | **구현 완료(0.2.0)** | 감사 이벤트(`--audit-dir`, 건수만) · `GET /health` · `/ready` · `/metrics` · 관찰 모드(`--observe`) · 정책 `degraded.min_verdict` · LiteLLM Generic Guardrail 서버(`garim guardrail` — 실험 · 위협 모델의 "막는다" 보증 밖, 지원 경로는 Chat Completions. LiteLLM 1.115.0 으로 가림 · 복원 · 스트리밍 확인) — `garim/audit.py` · `garim/guardrail.py`, [OPERATIONS.md](OPERATIONS.md) | 스트리밍 도구 호출 인자 복원, Responses · Anthropic Messages 의 스트리밍, 프록시의 조각 단위 스트리밍 복원 |
+| 앱 안에서 쓰는 길 | **구현 완료(0.3.0)** | `Guard`(스레드 · 사용자 사이에서 나눠 씀) · `check_request`(요청 전체, 프록시와 같은 코드) · `outbound_text`(막힌 글은 `BlockedError`) · `acheck` · OpenAI SDK 클라이언트(`garim.integrations.openai`, `/chat/completions` 만 검사) — [LIBRARY.md](LIBRARY.md) | 요청이 몰릴 때 L1 을 기다리는 실행기(지금은 `l1_busy` 로 건너뜀), Responses API |
 | 외부통신 0(§8.1-15b) | **검증 완료** | `tools/no_external_calls.py` — 소켓 봉인, CI 게이트 | — |
 
 **2026-10-28 공개 후 강화.** 코드만 준 독립 검토를 다섯 번 돌려 고쳤다 — 프록시가 검사하지 않던 요청 필드 전부,

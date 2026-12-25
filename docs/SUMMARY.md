@@ -1,6 +1,6 @@
 # 가림(Garim) — 프로젝트 요약
 
-> 2026-12-25 기준(0.2.0) · 외부 검토용 요약본 · 상세는 [DESIGN.md](DESIGN.md)(설계),
+> 2026-12-26 기준(0.3.0) · 외부 검토용 요약본 · 상세는 [DESIGN.md](DESIGN.md)(설계),
 > [RESULTS_L1.md](RESULTS_L1.md) · [RESULTS_L1_R2.md](RESULTS_L1_R2.md)(측정),
 > [IMPLEMENTATION_STATUS.md](IMPLEMENTATION_STATUS.md)(진행)
 
@@ -37,7 +37,8 @@
 **쓰는 방식 셋**: Python 라이브러리(`Inspector().check(...)`, 본체), CLI(`garim check` /
 `garim scan`), OpenAI 호환 로컬 프록시(`garim proxy` — 앱은 `base_url`만 바꾼다).
 0.2.0 부터 LiteLLM 게이트웨이의 가드레일 서버(`garim guardrail`, 실험)로도 띄울 수 있고, 건수만 남기는 감사
-기록과 관찰 모드가 있다([OPERATIONS.md](OPERATIONS.md)).
+기록과 관찰 모드가 있다([OPERATIONS.md](OPERATIONS.md)). 0.3.0 부터 파이썬 앱 안에서 `Guard` 와 OpenAI SDK 에
+끼우는 클라이언트로 프록시 없이 쓸 수 있다([LIBRARY.md](LIBRARY.md)).
 
 **핵심 설계 — 가역 정규화 후 재검사.** 자모 분해(`ㅇㅣㅈㅓㄴ`), 된소리화(`이쩐 찌시`),
 제로폭 문자, 전각·동형 문자, 한자 치환, 띄어쓰기 파괴, base64 같은 한국어 우회를
