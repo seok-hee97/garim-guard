@@ -168,7 +168,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "guardrail", help="LiteLLM Generic Guardrail API 서버 실행 (docs/OPERATIONS.md)"
     )
     guardrail.add_argument("--host", default="127.0.0.1", help="기본값은 루프백이다")
-    guardrail.add_argument("--port", type=_port, default=8081)
+    guardrail.add_argument("--port", type=_port, default=8082)
     guardrail.add_argument(
         "--vault-ttl",
         type=float,

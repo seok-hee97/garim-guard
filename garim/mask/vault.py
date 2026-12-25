@@ -31,9 +31,27 @@ _RESERVE_CEILING = 10**8
 # 조사 바로 뒤에 붙어 조사로 읽히게 하는 음절 — `과의` · `과도` · `로만` · `로는` · `로서` · `은요`.
 _PARTICLE_CONTINUATIONS = frozenset("의도만요는서써")
 
+_DIGIT_GAP = re.compile(r"(?<=\d)\s+(?=\d)")
+# 토큰의 꺾쇠를 이스케이프로 쓴 글자 — JSON(`\u003c`) · HTML(`&lt;`) · URL(`%3C`) · 전각. 두 번
+# 이스케이프한 것(`\\u003c` · `&amp;lt;`)도 받는다. 되풀이 상한은 긴 `\\\…` 에 느려지지 않게 한다.
+_ESCAPED_OPEN = re.compile(
+    r"\\{1,8}(?:u003c|x3c)|&(?:amp;){0,4}(?:lt|#0{0,6}60|#x0{0,6}3c);|%(?:25){0,4}3c|＜",
+    re.IGNORECASE,
+)
+_ESCAPED_CLOSE = re.compile(
+    r"\\{1,8}(?:u003e|x3e)|&(?:amp;){0,4}(?:gt|#0{0,6}62|#x0{0,6}3e);|%(?:25){0,4}3e|＞",
+    re.IGNORECASE,
+)
+
 
 def _coreference_key(value: str) -> str:
-    return "".join(unicodedata.normalize("NFKC", value).split())
+    """같은 값으로 볼 열쇠 — `김 철수` 와 `김철수` 는 같다.
+
+    ★ 독립 검토(2026-12-25) — 숫자 사이의 공백까지 지워서 `역삼로 1 23` 과 `역삼로 12 3` 이 한
+      토큰이 됐고, 복원하면 둘째 주소가 첫째로 바뀌었다. 숫자 사이의 공백은 한 칸으로 남긴다.
+    """
+    text = _DIGIT_GAP.sub("\0", unicodedata.normalize("NFKC", value))
+    return "".join(text.split())
 
 
 class Vault:
@@ -87,6 +105,15 @@ class Vault:
             self._reserve(text)
 
     def _reserve(self, text: str) -> None:
+        self._reserve_shapes(text)
+        # ★ 독립 검토(2026-12-25) — 도구 결과의 `\u003cPHONE_1\u003e`(Go 의 JSON)나
+        #   `&lt;PHONE_1&gt;` 는 모델이 `<PHONE_1>` 로 읽고 인용한다. 피하지 않으면 그 예시가 실제
+        #   번호로 복원된다.
+        plain = _ESCAPED_CLOSE.sub(">", _ESCAPED_OPEN.sub("<", text))
+        if plain != text:
+            self._reserve_shapes(plain)
+
+    def _reserve_shapes(self, text: str) -> None:
         for match in _TOKEN.finditer(text):
             label, number = match.group(1).upper(), int(match.group(2))
             canonical = f"<{label}_{number}>"

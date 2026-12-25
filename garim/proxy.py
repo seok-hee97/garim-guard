@@ -30,7 +30,10 @@ from __future__ import annotations
 import base64
 import contextlib
 import copy
+import functools
 import hashlib
+import http.client
+import ipaddress
 import json
 import math
 import re
@@ -61,6 +64,7 @@ from garim.attachments import (
 from garim.audit import AuditLog, Recorder, finding_counts
 from garim.detect.l1 import L1Backend
 from garim.detect.l2 import L2Backend
+from garim.detect.rules import detect_kr_pii, detect_secrets
 from garim.mask.vault import Vault
 from garim.models import CheckResult, Origin, Segment
 from garim.policy.engine import SEVERITY
@@ -692,12 +696,40 @@ _SETTING_NAME = re.compile(r"(?=.*[A-Za-z_])[A-Za-z0-9_\-:./]{1,128}", re.ASCII)
 _STREAM_OPTIONS = frozenset({"include_usage", "include_obfuscation"})
 
 
+# 이름 · ID 모양이어도 검사에서 빼지 않는 값 — 내장 정책이 막는 것뿐이다. 가리는 것(전화 · 카드)까지
+# 보면 무작위 ID 가 우연히 걸려 상류가 받지 않는 `<CARD_1>` 이 된다.
+# 외국인등록번호는 한글 앵커가 있어야 잡으므로 ASCII 뿐인 이 자리에서는 볼 수 없다.
+_NEVER_EXEMPT = frozenset({"L-KR-01", "L-SEC-01", "L-SEC-02", "L-SEC-03", "L-SEC-04"})
+_REAL_DEVELOPER_TOKEN = re.compile(r"glpat-|hf_[A-Za-z0-9]{30}")
+
+
+def _exempt(shape: re.Pattern[str], value: str) -> bool:
+    """검사하지 않아도 되는 설정 이름 · 대화 ID 인가.
+
+    ★ 독립 검토(2026-12-25) — 모양만 봐서, `model` 칸에 잘못 붙여 넣은 API 키나 `tool_call_id` 의
+      주민등록번호가 원문으로 나갔다.
+    """
+    if shape.fullmatch(value) is None:
+        return False
+    for item in [*detect_kr_pii(value), *detect_secrets(value)]:
+        if item.code not in _NEVER_EXEMPT or item.confidence < 0.5:
+            continue
+        # ★ 재검토(같은 날) — `rotate_secret:<hex>` 같은 도구 호출 ID 와 `hf_Meta-Llama-3-…` 같은
+        #   모델 이름이 막혔다. 이름 자리에서는 형식이 분명한 키만 본다.
+        if item.rule == "secret_assignment":
+            continue
+        if item.rule == "developer_token" and _REAL_DEVELOPER_TOKEN.search(value) is None:
+            continue
+        return False
+    return True
+
+
 def _expected_setting(key: str, value: Any) -> bool:
     """검사하지 않는 최상위 설정 키가 정말 설정 모양인가. 아니면 문자열 리프를 검사한다."""
     if value is None or isinstance(value, bool | int | float):
         return True
     if isinstance(value, str):
-        return bool(_SETTING_NAME.fullmatch(value))
+        return _exempt(_SETTING_NAME, value)
     if key == "stream_options" and isinstance(value, dict):
         return all(
             name in _STREAM_OPTIONS and isinstance(item, bool) for name, item in value.items()
@@ -707,15 +739,15 @@ def _expected_setting(key: str, value: Any) -> bool:
             str(name).isdigit() and isinstance(item, int | float) for name, item in value.items()
         )
     if key == "modalities" and isinstance(value, list):
-        return all(isinstance(item, str) and _SETTING_NAME.fullmatch(item) for item in value)
+        return all(isinstance(item, str) and _exempt(_SETTING_NAME, item) for item in value)
     if key == "tool_choice" and isinstance(value, dict):
 
         def names(node: Any) -> bool:
             if isinstance(node, dict):
-                return all(_SETTING_NAME.fullmatch(str(k)) and names(v) for k, v in node.items())
+                return all(_exempt(_SETTING_NAME, str(k)) and names(v) for k, v in node.items())
             if isinstance(node, list):
                 return all(names(item) for item in node)
-            return not isinstance(node, str) or bool(_SETTING_NAME.fullmatch(node))
+            return not isinstance(node, str) or _exempt(_SETTING_NAME, node)
 
         return names(value)
     return False
@@ -939,7 +971,7 @@ def _field_leaves(
                 leaves.append(_Leaf(("messages", index, _KeyName(key)), key, origin))
             if key == "role" or (key == "content" and isinstance(value, str)):
                 continue  # 본문 문자열은 메시지 세그먼트가 검사한다
-            if key == "tool_call_id" and isinstance(value, str) and _PROTOCOL_ID.fullmatch(value):
+            if key == "tool_call_id" and isinstance(value, str) and _exempt(_PROTOCOL_ID, value):
                 continue
             if key == "content" and isinstance(value, list):
                 for part_index, part in enumerate(value):
@@ -954,7 +986,7 @@ def _field_leaves(
             elif key == "tool_calls" and isinstance(value, list):
                 for call_index, call in enumerate(value):
                     call_id = call.get("id") if isinstance(call, dict) else None
-                    if isinstance(call_id, str) and _PROTOCOL_ID.fullmatch(call_id):
+                    if isinstance(call_id, str) and _exempt(_PROTOCOL_ID, call_id):
                         call = {k: v for k, v in call.items() if k != "id"}
                     _collect(call, (*path, call_index), origin, leaves)
             else:
@@ -1102,6 +1134,99 @@ def _read_bounded(response: Any, timeout: float) -> bytes:
         if size > MAX_UPSTREAM_BYTES:
             raise ProxyError(502, "upstream response is too large")
         chunks.append(chunk)
+
+
+class _Deadline:
+    """상류 호출의 단계(보내기 · 응답 머리 · 본문) 하나에 거는 기한. 넘기면 소켓을 끊는다.
+
+    ★ 독립 검토(2026-12-25) — 소켓 제한은 읽기 한 번마다라, 응답 머리 · 오류 본문 · 청크 크기 줄을
+      한 바이트씩 흘리거나 `100 Continue` 를 되풀이하는 상류가 스레드를 끝없이 붙잡았다.
+    """
+
+    def __init__(self, seconds: float) -> None:
+        self._seconds = seconds
+        self._timer: threading.Timer | None = None
+        self.expired = False
+
+    def arm(self, sock: Any) -> None:
+        self.cancel()
+        self._timer = threading.Timer(self._seconds, self._expire, (sock,))
+        self._timer.daemon = True
+        self._timer.start()
+
+    def cancel(self) -> None:
+        if self._timer is not None:
+            self._timer.cancel()
+
+    def _expire(self, sock: Any) -> None:
+        self.expired = True
+        # `SSLSocket.shutdown` 은 읽는 중인 스레드 밑에서 TLS 상태를 지운다 — 아래 소켓만 닫는다.
+        with contextlib.suppress(OSError):
+            socket.socket.shutdown(sock, socket.SHUT_RDWR)
+
+
+class _Watched:
+    """단계마다 `_Deadline` 을 다시 거는 연결."""
+
+    def __init__(self, *args: Any, deadline: _Deadline, **kwargs: Any) -> None:
+        self._deadline = deadline
+        super().__init__(*args, **kwargs)
+
+    def _tunnel(self) -> None:  # 환경 변수 프록시의 CONNECT 응답도 상대가 보내는 것이다
+        self._deadline.arm(self.sock)  # type: ignore[attr-defined]
+        super()._tunnel()  # type: ignore[misc]
+        self._deadline.cancel()
+
+    def connect(self) -> None:
+        super().connect()  # type: ignore[misc]
+        self._deadline.arm(self.sock)  # type: ignore[attr-defined]
+
+    def getresponse(self) -> Any:
+        # `Connection: close` 면 응답 머리를 읽은 뒤 `self.sock` 이 비므로 먼저 잡아 둔다.
+        sock = self.sock  # type: ignore[attr-defined]
+        self._deadline.arm(sock)
+        response = super().getresponse()  # type: ignore[misc]
+        self._deadline.arm(sock)
+        return response
+
+
+class _WatchedHTTP(_Watched, http.client.HTTPConnection):
+    pass
+
+
+class _WatchedHTTPS(_Watched, http.client.HTTPSConnection):
+    pass
+
+
+class _HTTPHandler(urllib.request.HTTPHandler):
+    def __init__(self, deadline: _Deadline) -> None:
+        super().__init__()
+        self._deadline = deadline
+
+    def http_open(self, req: Any) -> Any:
+        return self.do_open(functools.partial(_WatchedHTTP, deadline=self._deadline), req)
+
+
+class _HTTPSHandler(urllib.request.HTTPSHandler):
+    def __init__(self, deadline: _Deadline, *, context: Any) -> None:
+        super().__init__(context=context)
+        self._deadline, self._tls = deadline, context
+
+    def https_open(self, req: Any) -> Any:
+        opened = functools.partial(_WatchedHTTPS, deadline=self._deadline)
+        return self.do_open(opened, req, context=self._tls)
+
+
+def _loopback_url(url: str) -> bool:
+    host = (urllib.parse.urlsplit(url).hostname or "").lower().removesuffix(".")
+    if host == "localhost":
+        return True
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    address = getattr(address, "ipv4_mapped", None) or address
+    return address.is_loopback or address.is_unspecified  # `0.0.0.0` 으로 거는 연결도 이 기기다
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -1397,10 +1522,15 @@ class InspectionService:
                             _assign(outbound, leaf.path, piece)
             _restore_argument_strings(outbound)
             if result.masked_segments is not None:
+                # ★ 독립 검토(2026-12-25) — 글이 바뀌지 않은 메시지도 다시 써서, 다른 메시지를
+                #   가리면 글과 그림의 순서가 섞이고 뒤 글 파트의 `cache_control` 이 사라졌다. 바뀐
+                #   것만 다시 쓴다.
                 outbound["messages"] = [
-                    {**message, "content": _with_text(message.get("content"), text)}
-                    for message, text in zip(
-                        outbound["messages"], result.masked_segments, strict=True
+                    message
+                    if text == segment.text
+                    else {**message, "content": _with_text(message.get("content"), text)}
+                    for message, segment, text in zip(
+                        outbound["messages"], segments, result.masked_segments, strict=True
                     )
                 ]
             for item in (result, fields):
@@ -1481,12 +1611,21 @@ class ProxyService(InspectionService):
         )
         # ★ 전수 검토 — 기본 opener 는 3xx 를 따라가며 사용자의 Authorization 을 다른 호스트
         #   (https → http 포함)로 그대로 보냈다. 리다이렉트는 따라가지 않는다.
+        deadline = _Deadline(self.config.timeout_seconds)
+        handlers: list[Any] = [_NoRedirect, _HTTPHandler(deadline)]
+        if _loopback_url(url):
+            # ★ 독립 검토(2026-12-25) — `http_proxy` 가 있으면 같은 기기의 상류로 가는 요청과
+            #   `Authorization` 이 그 프록시로 나갔다. L2 판정기와 같이 끈다.
+            handlers.append(urllib.request.ProxyHandler({}))
         opener = urllib.request.build_opener(
-            _NoRedirect, urllib.request.HTTPSHandler(context=https_context())
+            *handlers, _HTTPSHandler(deadline, context=https_context())
         )
         try:
             with opener.open(request, timeout=self.config.timeout_seconds) as response:
-                return json.loads(_read_bounded(response, self.config.timeout_seconds))
+                raw = _read_bounded(response, self.config.timeout_seconds)
+            if deadline.expired:  # 길이를 적지 않은 본문은 끊긴 곳이 끝처럼 보인다
+                raise ProxyError(504, "upstream response took too long")
+            return json.loads(raw)
         except urllib.error.HTTPError as exc:
             if not 400 <= exc.code < 600:
                 raise ProxyError(
@@ -1495,18 +1634,29 @@ class ProxyService(InspectionService):
             # 상류의 오류 본문을 넘긴다 — 없으면 할당량 초과(429)·과부하(503)·키 오류를
             # 앱에서 구분할 수 없다. 상류가 받은 것은 이미 마스킹된 요청이므로 그 응답에
             # 원문이 실릴 자리는 없다.
-            raw = exc.read(4096)
+            try:
+                raw = exc.read(4096)
+            except (OSError, http.client.HTTPException):
+                raw = b""  # 본문을 못 읽어도 상태 코드는 안다 — 500 으로 덮지 않는다
             try:
                 detail: Any = json.loads(raw.decode("utf-8"))
             except (ValueError, RecursionError):
                 # UnicodeDecodeError · JSONDecodeError · 깊게 겹친 오류 본문(`[[[[…`).
                 detail = raw.decode("utf-8", errors="replace")[:1000]
             raise ProxyError(exc.code, "upstream rejected the request", detail) from exc
-        except OSError as exc:
+        except (OSError, http.client.HTTPException) as exc:
+            # 보내기 · TLS 악수의 시간 초과는 `URLError` 가 감싸고 온다.
+            if deadline.expired or isinstance(getattr(exc, "reason", exc), TimeoutError):
+                raise ProxyError(504, "upstream response took too long") from exc
+            if isinstance(exc, http.client.HTTPException) and not isinstance(exc, OSError):
+                kind = type(exc).__name__
+                raise ProxyError(502, f"upstream sent a broken HTTP response: {kind}") from exc
             raise ProxyError(502, f"upstream is unreachable: {exc}") from exc
         except (ValueError, RecursionError) as exc:
             # UnicodeDecodeError · JSONDecodeError · 4,300자리 넘는 정수(ValueError) · 깊은 중첩.
             raise ProxyError(502, "upstream returned a body that is not JSON") from exc
+        finally:
+            deadline.cancel()
 
     def handle_chat_completions(
         self,
@@ -1593,28 +1743,35 @@ def _completion_shaped(response: Any) -> bool:
     return isinstance(choices, list) and all(isinstance(choice, dict) for choice in choices)
 
 
-def _restore_text_fields(message: dict[str, Any], vault: Any) -> bool:
-    """`content` · `refusal` · `reasoning_content`(문자열 또는 `text` 파트 배열)을 복원한다.
+def _restore_node(node: Any, vault: Any) -> tuple[Any, bool]:
+    """메시지 안의 문자열을 모두 복원한다. 도구의 인자 · 입력은 JSON 이면 값 단위로 되돌린다.
 
     ★ 전수 검토 — `content` 문자열만 복원해서 `refusal` · 추론 본문 · 파트 배열의 토큰이 남았고,
       없는 토큰으로도 보고되지 않았다.
+    ★ 독립 검토(2026-12-25) — 필드를 하나씩 더하는 목록이라 custom 도구의 `input` · `reasoning` ·
+      `audio.transcript` 가 또 빠졌다. 요청 쪽(`_field_leaves`)처럼 목록을 두지 않는다.
     """
+    if isinstance(node, str):
+        return vault.restore_with_status(node)
     missing = False
-    for key in ("content", "refusal", "reasoning_content"):
-        value = message.get(key)
-        if isinstance(value, str):
-            message[key], key_missing = vault.restore_with_status(value)
-            missing = missing or key_missing
-        elif isinstance(value, list):
-            parts = []
-            for part in value:
-                if isinstance(part, dict) and isinstance(part.get("text"), str):
-                    text, part_missing = vault.restore_with_status(part["text"])
-                    missing = missing or part_missing
-                    part = {**part, "text": text}
-                parts.append(part)
-            message[key] = parts
-    return missing
+    if isinstance(node, list):
+        items = []
+        for item in node:
+            value, lost = _restore_node(item, vault)
+            missing = missing or lost
+            items.append(value)
+        return items, missing
+    if isinstance(node, dict):
+        restored = {}
+        for key, item in node.items():
+            if key in {"arguments", "input"} and isinstance(item, str):
+                value, lost = _restore_arguments(item, vault)
+            else:
+                value, lost = _restore_node(item, vault)
+            missing = missing or lost
+            restored[key] = value
+        return restored, missing
+    return node, False
 
 
 def _restore_choices(response: Any, vault: Any) -> tuple[Any, bool]:
@@ -1631,26 +1788,18 @@ def _restore_choices(response: Any, vault: Any) -> tuple[Any, bool]:
         if not isinstance(message, dict):
             restored.append(choice)
             continue
-        message = dict(message)
-        missing = _restore_text_fields(message, vault) or missing
         # ★ 인자도 돌아오는 길이다. 초판은 `content` 만 복원해서, 모델이 마스킹된 번호로
         #   함수를 부르면 앱의 도구가 `{"to": "<PHONE_1>"}` 을 받았다.
-        if isinstance(message.get("tool_calls"), list):
-            calls = []
-            for call in message["tool_calls"]:
-                function = call.get("function") if isinstance(call, dict) else None
-                if isinstance(function, dict) and isinstance(function.get("arguments"), str):
-                    arguments, call_missing = _restore_arguments(function["arguments"], vault)
-                    missing = missing or call_missing
-                    call = {**call, "function": {**function, "arguments": arguments}}
-                calls.append(call)
-            message["tool_calls"] = calls
-        legacy = message.get("function_call")
-        if isinstance(legacy, dict) and isinstance(legacy.get("arguments"), str):
-            arguments, call_missing = _restore_arguments(legacy["arguments"], vault)
-            missing = missing or call_missing
-            message["function_call"] = {**legacy, "arguments": arguments}
-        restored.append({**choice, "message": message})
+        fields = {}
+        for key, item in message.items():
+            try:
+                value, lost = _restore_node({key: item}, vault)
+            except RecursionError:
+                # 아주 깊은 필드 — 그 필드만 그대로 돌려주고, 토큰이 남았을 수 있다고 알린다.
+                value, lost = {key: item}, True
+            missing = missing or lost
+            fields.update(value)
+        restored.append({**choice, "message": fields})
     return {**response, "choices": restored}, missing
 
 
@@ -1680,17 +1829,18 @@ def to_sse(response: dict[str, Any], *, include_usage: bool = False) -> str:
                 "finish_reason": None,
             }
         )
-        delta: dict[str, Any] = {}
-        for key in ("content", "refusal", "reasoning_content"):
-            if isinstance(message.get(key), str):
-                delta[key] = message[key]
-        if isinstance(message.get("tool_calls"), list):
+        # ★ 독립 검토(2026-12-25) — 아는 필드의 문자열만 옮겨서, 본문이 파트 배열인 답은 통째로
+        #   사라지고 `reasoning` · `audio` 도 빠졌다. 메시지의 필드를 모두 옮긴다.
+        delta = {k: v for k, v in message.items() if k != "role" and v is not None}
+        content = delta.get("content")
+        if isinstance(content, list) and all(_is_text_part(part) for part in content):
+            # 스트리밍 클라이언트는 글자를 이어 붙인다 — 글만 든 배열은 문자열로 편다.
+            delta["content"] = "".join(part["text"] for part in content)
+        if isinstance(delta.get("tool_calls"), list):
             delta["tool_calls"] = [
-                {"index": call_index, **call}
-                for call_index, call in enumerate(message["tool_calls"])
+                {"index": call_index, **call} if isinstance(call, dict) else call
+                for call_index, call in enumerate(delta["tool_calls"])
             ]
-        if isinstance(message.get("function_call"), dict):
-            delta["function_call"] = message["function_call"]
         if delta:
             events.append({"index": index, "delta": delta, "finish_reason": None})
         events.append(

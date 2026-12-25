@@ -875,7 +875,7 @@ def build_guardrail_server(
     config: GuardrailConfig | None = None,
     *,
     host: str = "127.0.0.1",
-    port: int = 8081,
+    port: int = 8082,
     l1_backend: L1Backend | None = None,
     l2_backend: L2Backend | None = None,
     audit: AuditLog | None = None,

@@ -147,7 +147,7 @@ degraded:
 - 올리기만 한다. 이 값 때문에 판정이 낮아지지는 않는다.
 - 검사가 다 된 요청에는 영향이 없다.
 - **건너뛴 검사가 있을 때만 올린다.** 모델의 오류 · 시간 초과(`l1_error:…` · `l1_pipeline_error` ·
-  `l2_error:…` · `l2_parse_error`), 모델이 다 보지 못한 긴 입력(`l1_chunk_cap` · `l2_chunk_cap`),
+  `l1_timeout` · `l1_busy` · `l2_error:…` · `l2_parse_error` · `l2_skipped_after_error`), 모델이 다 보지 못한 긴 입력(`l1_chunk_cap` · `l2_chunk_cap`),
   `thorough` 모드인데 L2 가 없는 경우(`l2_not_wired`), 깨진 글자(`input_encoding_error`)가 그렇다.
 - 메시지가 64개(`limits.max_segments`)를 넘었다는 것만으로는 올리지 않는다(`segment_cap_exceeded`) — 그때도
   규칙 검사는 전부 돈다. 판정은 지금까지처럼 `warn` 이다.
@@ -173,7 +173,7 @@ LiteLLM 프록시를 이미 게이트웨이로 쓰고 있으면, 가림을 그 �
 
 ```bash
 export GARIM_GUARDRAIL_API_KEY="$(openssl rand -hex 32)"
-garim --policy strict guardrail --audit-dir ~/garim-audit        # 127.0.0.1:8081
+garim --policy strict guardrail --audit-dir ~/garim-audit        # 127.0.0.1:8082
 ```
 
 ```yaml
@@ -183,7 +183,7 @@ guardrails:
     litellm_params:
       guardrail: generic_guardrail_api
       mode: [pre_call, post_call]               # 보내기 전에 가리고, 받은 뒤에 되돌린다
-      api_base: http://127.0.0.1:8081
+      api_base: http://127.0.0.1:8082
       api_key: os.environ/GARIM_GUARDRAIL_API_KEY
       default_on: true
       forward_messages_as_sent: true            # 메시지의 다른 필드(name 등)도 검사하게 한다
@@ -316,7 +316,7 @@ LiteLLM 은 경로마다 다른 것을 가림에 넘기고, 돌려받은 것을 
 
 ### 띄우는 자리
 
-- 기본은 `127.0.0.1:8081` 이다. 게이트웨이와 같은 기기 · 같은 파드에 둔다.
+- 기본은 `127.0.0.1:8082` 이다(8081 은 이 저장소의 L2 `llama-server` 예시가 쓴다). 게이트웨이와 같은 기기 · 같은 파드에 둔다.
 - 다른 호스트에서 닿아야 하면 `GARIM_GUARDRAIL_API_KEY` 가 있어야 뜬다. 이 서버에 직접 닿는 쪽은 호출 ID 와
   키 해시를 스스로 적어 보낼 수 있다 — 둘 다 비밀이 아니다(호출 ID 는 게이트웨이가 응답 헤더와 로그에
   싣는다). 게이트웨이만 닿게 둔다.
