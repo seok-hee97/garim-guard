@@ -30,19 +30,24 @@ from __future__ import annotations
 import base64
 import contextlib
 import copy
+import hashlib
 import json
 import math
 import re
 import socket
+import sys
 import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from typing import Any
 
+from garim._version import __version__
 from garim.api import Inspector
 from garim.attachments import (
     MAX_DOCUMENTS_PER_REQUEST,
@@ -53,11 +58,13 @@ from garim.attachments import (
     pdf_candidate,
     text_views,
 )
+from garim.audit import AuditLog, Recorder, finding_counts
 from garim.detect.l1 import L1Backend
 from garim.detect.l2 import L2Backend
+from garim.mask.vault import Vault
 from garim.models import CheckResult, Origin, Segment
 from garim.policy.engine import SEVERITY
-from garim.policy.schema import load_policy
+from garim.policy.schema import BUILTIN_PROFILES, load_policy
 from garim.tls import https_context
 
 # OpenAI 역할 → §3.2.1 origin. `tool` 과 `function` 은 모델이 아니라 외부가 채운
@@ -105,6 +112,9 @@ class ProxyConfig:
     l1_model_dir: str | None = None
     l1_model_file: str = "garim_l1.int8.onnx"
     streaming: str = "buffered"
+    # 관찰 모드 — 판정을 기록만 하고 가리지도 막지도 않는다. 정책을 켜기 전에 실제 트래픽에서
+    # 무엇이 걸리는지 재려는 것이고, 그동안에는 원문이 그대로 상류로 나간다.
+    observe: bool = False
 
     def __post_init__(self) -> None:
         if not self.upstream_base_url.startswith(("http://", "https://")):
@@ -766,6 +776,15 @@ def _parse_arguments(index: int, arguments: Any) -> Any:
         ) from exc
     except json.JSONDecodeError:
         return arguments  # JSON 이 아니면 문자열 하나로 검사한다
+    except ValueError as exc:
+        # ★ 독립 검토(0.2.0) — 4,300자리 넘는 정수는 파이썬이 읽지 않는다(`ValueError`). 500 으로
+        #   답했고, 게이트웨이의 `fail_on_error: false` 는 그 요청을 검사 없이 통과시켰다. 문자열
+        #   하나로 검사하지도 않는다 — 상류의 파서는 읽을 수 있고, `\uXXXX` 로 적은 값이 풀린다.
+        raise ProxyError(
+            400,
+            f"messages[{index}] tool call arguments hold a number too long to read; "
+            "request was not forwarded",
+        ) from exc
     # `\uXXXX` 이스케이프를 푼 값을 검사한다 — 기본 `json.dumps` 는 한글을 전부 이스케이프하고
     # 규칙은 이스케이프된 바이트를 읽지 못한다. JSON 문자열 하나(`"…\nkim@…"`)도 푼 값으로
     # 검사해야 마스킹이 이스케이프를 먹지 않는다(3차 검토).
@@ -1090,89 +1109,175 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-class ProxyService:
-    """검사 → (허용 시) 상류 전달 → 복원. 전송은 `sender` 로 주입해 테스트한다."""
+@dataclass(slots=True)
+class _Inspected:
+    """요청 하나를 검사한 결과 — 판정과, 막지 않았다면 상류로 보낼 가린 사본."""
+
+    verdict: str
+    degraded: bool
+    reasons: list[str]
+    checked: list[tuple[CheckResult, Any]]
+    extra_reasons: set[str]
+    flagged: list[_Attachment]
+    # 가린 사본. 판정이 block 이면 만들지 않는다(None) — 막은 요청을 보낼 꼴로 두지 않는다.
+    outbound: dict[str, Any] | None
+    masked: bool
+    inspector: Inspector
+    # 기록용 — 건수뿐이다(값 · 위치 없음).
+    findings: list[dict[str, Any]]
+    masked_counts: dict[str, int]
+    seconds: float
+
+    def headers(self) -> dict[str, str]:
+        headers = {
+            "X-Garim-Verdict": self.verdict,
+            "X-Garim-Degraded": "true" if self.degraded else "false",
+        }
+        if self.reasons:
+            headers["X-Garim-Degraded-Reasons"] = ",".join(self.reasons)
+        return headers
+
+    def trace(self) -> dict[str, Any]:
+        return {
+            "verdict": self.verdict,
+            "degraded": self.degraded,
+            "degraded_reasons": list(self.reasons),
+            "findings": self.findings,
+            "attachments": [
+                {"kind": item.kind, "reason": item.reason or "unmaskable"} for item in self.flagged
+            ],
+            "inspect_seconds": self.seconds,
+        }
+
+
+# 검사할 수 없어 거절하는(관찰 모드에서는 "거절했을") 요청의 사유 이름.
+UNINSPECTABLE = "request_uninspectable"
+# 검사하다가 예상하지 못한 예외가 났다 — 가림의 결함이거나 자원이 모자란 것이다.
+INSPECTION_FAILED = "inspection_failed"
+
+
+_FAILURES_SEEN: set[tuple[str, str]] = set()
+
+
+def note_failure(where: str, exc: Exception) -> None:
+    """예상하지 못한 예외를 종류마다 한 번 stderr 에 알린다 — 예외의 이름만 싣는다(값은 없다).
+
+    요청마다 찍지 않는다 — 같은 요청을 되풀이해 로그를 채울 수 있다. 횟수는 계측에 있다.
+    """
+    seen = (where, type(exc).__name__)
+    if seen not in _FAILURES_SEEN:
+        _FAILURES_SEEN.add(seen)
+        print(
+            f"garim: warning — {where} failed ({seen[1]}); see garim_degraded_total",
+            file=sys.stderr,
+        )
+
+
+def inspection_failure(exc: Exception) -> str | None:
+    """`inspect` 가 낸 예외를 사유 이름으로 — 검사 실패가 아니면(5xx `ProxyError`) `None`."""
+    if isinstance(exc, ProxyError):
+        return UNINSPECTABLE if 400 <= exc.status < 500 else None
+    note_failure("inspection", exc)
+    return INSPECTION_FAILED
+
+
+def _policy_label(path: str | None) -> str:
+    """기록에 남길 정책 이름 — 내장 프로필 이름, 또는 파일 내용의 해시 앞 12자."""
+    if path is None:
+        return "default"
+    if str(path) in BUILTIN_PROFILES:
+        return str(path)
+    try:
+        return "custom:" + hashlib.sha256(Path(path).read_bytes()).hexdigest()[:12]
+    except OSError:
+        return "custom"
+
+
+class InspectionService:
+    """요청을 검사해 판정과 가린 사본을 만든다 — 프록시와 가드레일 서버가 같이 쓴다.
+
+    검사 경로는 하나다. 들어오는 길(Chat Completions · 가드레일 API)이 달라도 같은 `inspect` 를
+    거치므로, 한쪽에서 고친 우회가 다른 쪽에 남지 않는다.
+    """
+
+    endpoint = "chat.completions"
 
     def __init__(
         self,
-        config: ProxyConfig,
         *,
-        sender: Any = None,
+        policy_path: str | None = None,
+        mode: str = "interactive",
+        l1_model_dir: str | None = None,
+        l1_model_file: str = "garim_l1.int8.onnx",
         l1_backend: L1Backend | None = None,
         l2_backend: L2Backend | None = None,
+        observe: bool = False,
+        audit: AuditLog | None = None,
     ) -> None:
-        self.config = config
+        if mode not in {"interactive", "thorough"}:
+            raise ValueError("mode must be 'interactive' or 'thorough'")
+        self.mode = mode
+        self.observe = bool(observe)
         # 모델은 프로세스에 한 번만 올린다. 볼트는 요청마다 새로 만들어야 하므로
         # (다른 요청의 원문이 이 응답에 복원되면 안 된다) Inspector 는 요청마다,
         # 백엔드는 공유다. 공유를 견디는 조건은 `OnnxL1Backend` 가 진다.
         # ★ 전수 검토 — `inspector=` 인자로 Inspector 하나를 넘기면 모든 요청이 볼트 하나를 나눠
         #   써서 앞 요청의 번호가 뒤 요청 응답에 복원됐다. 그 인자를 없앴다.
-        if l1_backend is None and config.l1_model_dir is not None:
+        if l1_backend is None and l1_model_dir is not None:
             from garim.detect.l1 import OnnxL1Backend
 
-            l1_backend = OnnxL1Backend(config.l1_model_dir, model_filename=config.l1_model_file)
+            l1_backend = OnnxL1Backend(l1_model_dir, model_filename=l1_model_file)
 
         # ★ 0.1.6 재검토 — 요청마다 정책 YAML 을 다시 읽어서, 도는 중에 파일을 고치면 검증 없이 바로
         #   반영되고 잘못 고치면 모든 요청이 500 이 됐다. 시작할 때 한 번 읽고 검증한다(잘못된
         #   정책이면 뜨지 않는다). 바꾸려면 프록시를 다시 띄운다.
-        policy = load_policy(config.policy_path)
+        policy = load_policy(policy_path)
         # Unlike the library API, the proxy parsed the protocol-level role itself.
         # This is the one place where DESIGN §2.5b allows origin trust.
         policy.origin_policy.trust_declared = True
 
-        def trusted_inspector() -> Inspector:
-            return Inspector(policy, l1_backend=l1_backend, l2_backend=l2_backend)
+        def trusted_inspector(vault: Vault | None = None) -> Inspector:
+            return Inspector(policy, l1_backend=l1_backend, l2_backend=l2_backend, vault=vault)
 
         trusted_inspector()  # chunk_size 와 L1 max_length 같은 조합 오류도 시작할 때 낸다
         self._inspector_factory = trusted_inspector
-        self._sender = sender or self._send_upstream
-
-    def _send_upstream(self, path: str, payload: dict[str, Any], headers: dict[str, str]) -> Any:
-        url = self.config.upstream_base_url.rstrip("/") + path
-        request = urllib.request.Request(  # noqa: S310 - 사용자가 선언한 상류다
-            url,
-            data=json.dumps(payload).encode("utf-8"),
-            headers={"Content-Type": "application/json", **headers},
-            method="POST",
+        self.layers = tuple(
+            name
+            for name, present in (
+                ("L0", True),
+                ("L1", l1_backend is not None),
+                ("L2", l2_backend is not None and mode == "thorough"),
+            )
+            if present
         )
-        # ★ 전수 검토 — 기본 opener 는 3xx 를 따라가며 사용자의 Authorization 을 다른 호스트
-        #   (https → http 포함)로 그대로 보냈다. 리다이렉트는 따라가지 않는다.
-        opener = urllib.request.build_opener(
-            _NoRedirect, urllib.request.HTTPSHandler(context=https_context())
+        self.policy_label = _policy_label(policy_path)
+        self.recorder = Recorder(
+            audit=audit,
+            mode=mode,
+            policy=self.policy_label,
+            layers=self.layers,
+            observe=self.observe,
         )
-        try:
-            with opener.open(request, timeout=self.config.timeout_seconds) as response:
-                return json.loads(_read_bounded(response, self.config.timeout_seconds))
-        except urllib.error.HTTPError as exc:
-            if not 400 <= exc.code < 600:
-                raise ProxyError(
-                    502, f"upstream answered {exc.code}; redirects are not followed"
-                ) from exc
-            # 상류의 오류 본문을 넘긴다 — 없으면 할당량 초과(429)·과부하(503)·키 오류를
-            # 앱에서 구분할 수 없다. 상류가 받은 것은 이미 마스킹된 요청이므로 그 응답에
-            # 원문이 실릴 자리는 없다.
-            raw = exc.read(4096)
-            try:
-                detail: Any = json.loads(raw.decode("utf-8"))
-            except (UnicodeDecodeError, json.JSONDecodeError):
-                detail = raw.decode("utf-8", errors="replace")[:1000]
-            raise ProxyError(exc.code, "upstream rejected the request", detail) from exc
-        except OSError as exc:
-            raise ProxyError(502, f"upstream is unreachable: {exc}") from exc
-        except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
-            raise ProxyError(502, "upstream returned a body that is not JSON") from exc
 
-    def handle_chat_completions(
-        self, payload: dict[str, Any], headers: dict[str, str]
-    ) -> tuple[int, dict[str, Any], dict[str, str]]:
-        stream = bool(payload.get("stream"))
-        if stream and self.config.streaming == "refuse":
-            # 조각난 응답에서 볼트 토큰이 청크 경계에 걸리면 복원이 조용히 깨진다.
-            raise ProxyError(400, "streaming is not supported: masked tokens cannot be restored")
+    def ready(self) -> dict[str, Any]:
+        """`GET /ready` 의 본문 — 무엇이 떠 있는지. 요청의 내용은 없다."""
+        return {
+            "status": "ready",
+            "version": __version__,
+            "endpoint": self.endpoint,
+            "mode": self.mode,
+            "layers": list(self.layers),
+            "policy": self.policy_label,
+            "observe": self.observe,
+            "audit": self.recorder.audit is not None,
+        }
 
+    def inspect(self, payload: dict[str, Any], *, vault: Vault | None = None) -> _Inspected:
+        """`messages` 와 그 밖의 필드 · 첨부를 검사한다. 보내지도 복원하지도 않는다."""
+        started = time.perf_counter()
         messages = payload.get("messages")
         segments = segments_from_messages(messages)
-        inspector = self._inspector_factory()
+        inspector = self._inspector_factory(vault)
         attachments: list[_Attachment] = []
         # 요청 하나에서 문서로부터 꺼낼 [글자 수, 문서 수] — 검사 상한을 넘기면 어차피 막는다
         # (재검토: 작은 첨부 여러 개가 수 GB 의 글을 메모리에 쌓을 수 있었다).
@@ -1194,7 +1299,7 @@ class ProxyService:
         for item in attachments:
             if item.text:
                 inspector.vault.reserve_literals(item.text)
-        result = inspector.check(segments, mode=self.config.mode)
+        result = inspector.check(segments, mode=self.mode)
         # 본문 밖 필드는 따로 검사한다 — 큰 `tools` 정의가 본문과 `max_input_chars` 를 나눠
         # 쓰면 PII 하나 없는 에이전트 요청이 `input_truncated` 로 차단됐다. 같은 Inspector 라
         # 볼트를 공유하고 토큰 번호가 겹치지 않는다.
@@ -1204,16 +1309,18 @@ class ProxyService:
                     Segment(_FIELD_SEPARATOR.join(leaf.text for leaf in group), origin=origin)
                     for origin, group in groups
                 ],
-                mode=self.config.mode,
+                mode=self.mode,
             )
             if groups
             else None
         )
         checked = [(result, lambda segment, offset: (segment, segment))]
+        sources = [("message", result)]
         if fields is not None:
             checked.append(
                 (fields, lambda segment, offset: (None, _leaf_message(groups[segment][1], offset)))
             )
+            sources.append(("field", fields))
         verdicts = [item.verdict for item, _ in checked]
         extra_reasons: set[str] = set()
         # 첨부 — 문서는 꺼낸 글을 따로 검사하고(가릴 수는 없다), 읽지 못한 문서 · 글을 꺼낼 수 없는
@@ -1225,7 +1332,7 @@ class ProxyService:
         if documents:
             documents_result = inspector.check(
                 [Segment(item.text or "", origin=item.origin) for item in documents],
-                mode=self.config.mode,
+                mode=self.mode,
             )
             checked.append(
                 (
@@ -1233,6 +1340,7 @@ class ProxyService:
                     lambda segment, offset: (None, documents[segment].message),
                 )
             )
+            sources.append(("document", documents_result))
             # 문서는 가리지 않으므로 요청의 판정이 `mask` 가 되지는 않는다. 대신 가려야 할 값이
             # 하나라도 있으면 정책을 건다 — ★ 재검토: 판정이 정확히 mask 일 때만 걸어서, 같은 문서의
             # 기밀 표식(warn) 하나가 연락처를 그대로 보내게 했다.
@@ -1270,48 +1378,203 @@ class ProxyService:
         reasons = sorted(
             {reason for item, _ in checked for reason in item.degraded_reasons} | extra_reasons
         )
-        response_headers = {
-            "X-Garim-Verdict": verdict,
-            "X-Garim-Degraded": "true" if degraded else "false",
-        }
-        if reasons:
-            response_headers["X-Garim-Degraded-Reasons"] = ",".join(reasons)
 
-        if verdict == "block":
-            return 400, _blocked_body(checked, verdict, extra_reasons, flagged), response_headers
-
-        outbound = working
-        if fields is not None and fields.masked_segments is not None:
-            for (_, group), text in zip(groups, fields.masked_segments, strict=True):
-                pieces = text.split(_FIELD_SEPARATOR)
-                if len(pieces) != len(group):
-                    raise ProxyError(
-                        400, "masking crossed a field boundary; request was not forwarded"
+        outbound: dict[str, Any] | None = None
+        masked_counts: dict[str, int] = {}
+        was_masked = False
+        if verdict != "block":
+            outbound = working
+            if fields is not None and fields.masked_segments is not None:
+                for (_, group), text in zip(groups, fields.masked_segments, strict=True):
+                    pieces = text.split(_FIELD_SEPARATOR)
+                    if len(pieces) != len(group):
+                        raise ProxyError(
+                            400, "masking crossed a field boundary; request was not forwarded"
+                        )
+                    # 역순 — 키 이름을 바꾸기 전에 그 아래 값부터 쓴다(`_assign`).
+                    for leaf, piece in reversed(list(zip(group, pieces, strict=True))):
+                        if piece != leaf.text:
+                            _assign(outbound, leaf.path, piece)
+            _restore_argument_strings(outbound)
+            if result.masked_segments is not None:
+                outbound["messages"] = [
+                    {**message, "content": _with_text(message.get("content"), text)}
+                    for message, text in zip(
+                        outbound["messages"], result.masked_segments, strict=True
                     )
-                # 역순 — 키 이름을 바꾸기 전에 그 아래 값부터 쓴다(`_assign`).
-                for leaf, piece in reversed(list(zip(group, pieces, strict=True))):
-                    if piece != leaf.text:
-                        _assign(outbound, leaf.path, piece)
-        _restore_argument_strings(outbound)
-        if result.masked_segments is not None:
-            outbound["messages"] = [
-                {**message, "content": _with_text(message.get("content"), text)}
-                for message, text in zip(outbound["messages"], result.masked_segments, strict=True)
-            ]
-        masked = result.masked_segments is not None or (
-            fields is not None and fields.masked_segments is not None
+                ]
+            for item in (result, fields):
+                if item is None or item.masked_segments is None:
+                    continue
+                was_masked = True
+                for finding in item.leaks:
+                    if finding.mask_required or inspector.policy.mode_for(finding.code) == "mask":
+                        masked_counts[finding.code] = masked_counts.get(finding.code, 0) + 1
+        return _Inspected(
+            verdict=verdict,
+            degraded=degraded,
+            reasons=reasons,
+            checked=checked,
+            extra_reasons=extra_reasons,
+            flagged=flagged,
+            outbound=outbound,
+            masked=was_masked,
+            inspector=inspector,
+            findings=finding_counts(sources),
+            masked_counts=masked_counts,
+            seconds=time.perf_counter() - started,
         )
+
+    def authorize(self, request_headers: Any) -> None:
+        """본문을 읽기 전에 보낸 쪽을 확인한다 — 받지 않을 요청이면 `ProxyError` 를 올린다.
+
+        프록시는 확인하지 않는다(루프백에서 쓰고, 인증은 상류가 한다).
+        """
+
+    def dispatch(
+        self, payload: dict[str, Any], request_headers: Any, trace: dict[str, Any]
+    ) -> tuple[int, dict[str, Any], dict[str, str]]:
+        raise NotImplementedError
+
+
+class ProxyService(InspectionService):
+    """검사 → (허용 시) 상류 전달 → 복원. 전송은 `sender` 로 주입해 테스트한다."""
+
+    def __init__(
+        self,
+        config: ProxyConfig,
+        *,
+        sender: Any = None,
+        l1_backend: L1Backend | None = None,
+        l2_backend: L2Backend | None = None,
+        audit: AuditLog | None = None,
+    ) -> None:
+        self.config = config
+        super().__init__(
+            policy_path=config.policy_path,
+            mode=config.mode,
+            l1_model_dir=config.l1_model_dir,
+            l1_model_file=config.l1_model_file,
+            l1_backend=l1_backend,
+            l2_backend=l2_backend,
+            observe=config.observe,
+            audit=audit,
+        )
+        self._sender = sender or self._send_upstream
+
+    def dispatch(
+        self, payload: dict[str, Any], request_headers: Any, trace: dict[str, Any]
+    ) -> tuple[int, dict[str, Any], dict[str, str]]:
+        forwarded: dict[str, str] = {}
+        authorization = request_headers.get("Authorization")
+        if authorization and self.config.forward_authorization:
+            forwarded["Authorization"] = authorization
+        return self.handle_chat_completions(payload, forwarded, trace)
+
+    def _send_upstream(self, path: str, payload: dict[str, Any], headers: dict[str, str]) -> Any:
+        url = self.config.upstream_base_url.rstrip("/") + path
+        request = urllib.request.Request(  # noqa: S310 - 사용자가 선언한 상류다
+            url,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json", **headers},
+            method="POST",
+        )
+        # ★ 전수 검토 — 기본 opener 는 3xx 를 따라가며 사용자의 Authorization 을 다른 호스트
+        #   (https → http 포함)로 그대로 보냈다. 리다이렉트는 따라가지 않는다.
+        opener = urllib.request.build_opener(
+            _NoRedirect, urllib.request.HTTPSHandler(context=https_context())
+        )
+        try:
+            with opener.open(request, timeout=self.config.timeout_seconds) as response:
+                return json.loads(_read_bounded(response, self.config.timeout_seconds))
+        except urllib.error.HTTPError as exc:
+            if not 400 <= exc.code < 600:
+                raise ProxyError(
+                    502, f"upstream answered {exc.code}; redirects are not followed"
+                ) from exc
+            # 상류의 오류 본문을 넘긴다 — 없으면 할당량 초과(429)·과부하(503)·키 오류를
+            # 앱에서 구분할 수 없다. 상류가 받은 것은 이미 마스킹된 요청이므로 그 응답에
+            # 원문이 실릴 자리는 없다.
+            raw = exc.read(4096)
+            try:
+                detail: Any = json.loads(raw.decode("utf-8"))
+            except (ValueError, RecursionError):
+                # UnicodeDecodeError · JSONDecodeError · 깊게 겹친 오류 본문(`[[[[…`).
+                detail = raw.decode("utf-8", errors="replace")[:1000]
+            raise ProxyError(exc.code, "upstream rejected the request", detail) from exc
+        except OSError as exc:
+            raise ProxyError(502, f"upstream is unreachable: {exc}") from exc
+        except (ValueError, RecursionError) as exc:
+            # UnicodeDecodeError · JSONDecodeError · 4,300자리 넘는 정수(ValueError) · 깊은 중첩.
+            raise ProxyError(502, "upstream returned a body that is not JSON") from exc
+
+    def handle_chat_completions(
+        self,
+        payload: dict[str, Any],
+        headers: dict[str, str],
+        trace: dict[str, Any] | None = None,
+    ) -> tuple[int, dict[str, Any], dict[str, str]]:
+        """`trace` 를 주면 기록에 쓸 것(판정 · 건수 · 걸린 시간)을 채운다 — 값은 넣지 않는다."""
+        trace = {} if trace is None else trace
+        stream = bool(payload.get("stream"))
+        trace["stream"] = stream
+        trace["outcome"] = "refused"
+        if stream and self.config.streaming == "refuse":
+            # 조각난 응답에서 볼트 토큰이 청크 경계에 걸리면 복원이 조용히 깨진다.
+            raise ProxyError(400, "streaming is not supported: masked tokens cannot be restored")
+
+        inspected: _Inspected | None
+        try:
+            inspected = self.inspect(payload)
+        except Exception as exc:
+            reason = inspection_failure(exc) if self.observe else None
+            if reason is None:
+                raise
+            # ★ 독립 검토 — 관찰 모드인데도 검사할 수 없는 요청(도구 호출 인자의 겹친 키, 가림이
+            #   예약한 글자, 가리면 키 둘이 합쳐지는 요청)은 400 으로 거절했다. 관찰 모드는 받은
+            #   것을 그대로 보낸다 — "거절했을 것" 이라고만 적는다. 검사 중의 다른 예외(500 이었다)
+            #   도 같다(2차).
+            inspected = None
+            trace.update(degraded=True, degraded_reasons=[reason])
+            response_headers = {"X-Garim-Degraded": "true", "X-Garim-Degraded-Reasons": reason}
+        else:
+            trace.update(inspected.trace())
+            response_headers = inspected.headers()
+        if self.observe:
+            response_headers["X-Garim-Observe"] = "true"
+
+        if inspected is not None and inspected.verdict == "block" and not self.observe:
+            trace["outcome"] = "blocked"
+            body = _blocked_body(
+                inspected.checked, inspected.verdict, inspected.extra_reasons, inspected.flagged
+            )
+            return 400, body, response_headers
+
+        vault: Vault | None = None
+        if inspected is None or self.observe or inspected.outbound is None:
+            # 관찰 모드 — 판정은 기록만 하고, 받은 요청을 가리지도 막지도 않고 그대로 보낸다.
+            outbound = dict(payload)
+        else:
+            outbound = inspected.outbound
+            if inspected.masked:
+                vault = inspected.inspector.vault
+            trace["masked"] = inspected.masked_counts
 
         if stream:
             # 상류에는 스트리밍 없이 묻는다 — 전문을 복원한 뒤 SSE 로 다시 쪼갠다(`to_sse`).
             outbound["stream"] = False
             outbound.pop("stream_options", None)
-        upstream = self._sender("/chat/completions", outbound, headers)
+        trace["outcome"] = "upstream_error"
+        sent = time.perf_counter()
+        try:
+            upstream = self._sender("/chat/completions", outbound, headers)
+        finally:
+            trace["upstream_seconds"] = time.perf_counter() - sent
         if stream and not _completion_shaped(upstream):
             # SSE 로 다시 쪼갤 수 없다 — 연결을 끊는 대신 502 로 알린다(전수 검토).
             raise ProxyError(502, "upstream returned a body that is not a chat completion")
-        if masked:
-            upstream, restore_missing = _restore_choices(upstream, inspector.vault)
+        if vault is not None:
+            upstream, restore_missing = _restore_choices(upstream, vault)
             if restore_missing:
                 response_headers["X-Garim-Verdict"] = "warn"
                 response_headers["X-Garim-Degraded"] = "true"
@@ -1320,6 +1583,8 @@ class ProxyService:
                 if "vault_restore_miss" not in reasons:
                     reasons.append("vault_restore_miss")
                 response_headers["X-Garim-Degraded-Reasons"] = ",".join(reasons)
+                trace["degraded_reasons"] = [*trace["degraded_reasons"], "vault_restore_miss"]
+        trace["outcome"] = "forwarded"
         return 200, upstream, response_headers
 
 
@@ -1450,10 +1715,20 @@ def _restore_arguments(arguments: str, vault: Any) -> tuple[str, bool]:
 
     원문을 JSON 텍스트에 그대로 끼워 넣으면 따옴표·역슬래시가 든 값이 인자를 깨뜨린다.
     """
+
+    def untouched() -> tuple[str, bool]:
+        # 읽을 수 없는 JSON 이다 — 글자로 끼워 넣지 않는다(따옴표가 든 값이 구조를 바꾼다).
+        # 토큰이 들어 있으면 남고, 남았다고 알린다.
+        value, lost = vault.restore_with_status(arguments)
+        return arguments, lost or value != arguments
+
     try:
         parsed = json.loads(arguments)
     except json.JSONDecodeError:
         return vault.restore_with_status(arguments)
+    except (ValueError, RecursionError):
+        # ★ 독립 검토(0.2.0) — 4,300자리 넘는 정수 · 깊은 중첩이 예외로 새어 500 이 됐다.
+        return untouched()
     missing = False
     changed = False
 
@@ -1470,7 +1745,10 @@ def _restore_arguments(arguments: str, vault: Any) -> tuple[str, bool]:
             return {walk(key): walk(value) for key, value in node.items()}
         return node
 
-    restored = walk(parsed)
+    try:
+        restored = walk(parsed)
+    except RecursionError:
+        return untouched()
     if not changed:
         return arguments, missing
     return json.dumps(restored, ensure_ascii=False), missing
@@ -1508,8 +1786,21 @@ def _utf8(text: str) -> bytes:
         return _LONE_SURROGATE.sub(lambda m: f"\\u{ord(m.group()):04x}", text).encode("utf-8")
 
 
+# 루프백에 묶인 서버가 GET 에서 받는 `Host` — 이름이 다르면 DNS 리바인딩으로 온 브라우저다.
+_LOOPBACK_HOST = re.compile(r"(?:localhost|127(?:\.\d{1,3}){3}|\[::1\])(?::\d{1,5})?", re.I)
+_GET_PATHS = frozenset({"/health", "/ready", "/metrics"})
+
+
+def _loopback_address(address: Any) -> bool:
+    host = str(address[0]) if isinstance(address, tuple) and address else ""
+    return host == "::1" or host.startswith("127.")
+
+
 class _Handler(BaseHTTPRequestHandler):
-    service: ProxyService
+    service: InspectionService
+    # 이 서버가 받는 POST 경로와, 그 밖의 경로에 돌려줄 안내.
+    post_paths: frozenset[str] = frozenset({"/v1/chat/completions", "/chat/completions"})
+    not_found = "garim proxy serves POST /v1/chat/completions only"
     protocol_version = "HTTP/1.1"
     # 본문을 보내지 않고 붙잡고 있는 연결이 스레드를 계속 묶어 두지 못하게 한다. 상류를
     # 기다리는 동안에는 이 소켓을 읽지 않으므로 `--upstream-timeout` 과는 무관하다.
@@ -1544,6 +1835,7 @@ class _Handler(BaseHTTPRequestHandler):
 
     def _reply_sse(self, body: str, headers: dict[str, str]) -> None:
         encoded = _utf8(body)
+        self.service.recorder.http(200)
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
         self.send_header("Cache-Control", "no-cache")
@@ -1554,6 +1846,7 @@ class _Handler(BaseHTTPRequestHandler):
 
     def _reply(self, status: int, body: dict[str, Any], headers: dict[str, str]) -> None:
         encoded = _utf8(json.dumps(body, ensure_ascii=False))
+        self.service.recorder.http(status)
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(encoded)))
@@ -1569,8 +1862,44 @@ class _Handler(BaseHTTPRequestHandler):
         self.close_connection = True
         self._reply(status, {"error": {"message": message}}, {})
 
+    def _local_reader(self) -> bool:
+        """`GET` 을 보낸 쪽이 이 기계의 도구인가 — 다른 출처의 웹 페이지가 읽지 못하게 한다.
+
+        브라우저는 같은 출처의 GET 에 `Origin` 을 붙이지 않으므로, DNS 리바인딩(공격자 이름이
+        127.0.0.1 로 풀린다)은 `Host` 로만 가려낸다. 루프백에 묶인 서버는 루프백 이름의 `Host` 만
+        받는다. 다른 주소에 묶었으면(사용자가 고른 것이다) 이름을 알 수 없어 `Origin` 만 본다.
+        """
+        origin = self.headers.get("Origin")
+        if origin is not None and not _local_origin(origin):
+            return False
+        host = self.headers.get("Host")
+        if host is None or not _loopback_address(self.server.server_address):
+            return True
+        return bool(_LOOPBACK_HOST.fullmatch(host.strip()))
+
     def do_GET(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler contract
-        self._refuse_unread(404, "garim proxy serves POST /v1/chat/completions only")
+        """`/health` · `/ready` · `/metrics` — 떠 있는지와 건수만 답한다. 요청의 내용은 없다."""
+        self._header_timer.cancel()
+        if self._expired:
+            return
+        path = self.path.split("?", 1)[0].rstrip("/")
+        if path not in _GET_PATHS:
+            self._refuse_unread(404, self.not_found)
+            return
+        if not self._local_reader():
+            self._refuse_unread(403, "requests from a browser page on another origin are refused")
+            return
+        self.close_connection = True  # 본문이 딸려 왔어도 다음 요청으로 읽지 않는다
+        if path == "/metrics":
+            encoded = self.service.recorder.metrics.render().encode("utf-8")
+            self.service.recorder.http(200)
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+            self.send_header("Content-Length", str(len(encoded)))
+            self.end_headers()
+            self.wfile.write(encoded)
+            return
+        self._reply(200, {"status": "ok"} if path == "/health" else self.service.ready(), {})
 
     def _read_body(self, length: int) -> bytes | None:
         """본문을 `BODY_DEADLINE_SECONDS` 안에 다 받는다. 못 받으면 None."""
@@ -1591,8 +1920,8 @@ class _Handler(BaseHTTPRequestHandler):
         self._header_timer.cancel()  # 헤더를 다 받았다 — 본문은 `BODY_DEADLINE_SECONDS` 를 따른다
         if self._expired:
             return
-        if self.path.rstrip("/") not in {"/v1/chat/completions", "/chat/completions"}:
-            self._refuse_unread(404, "garim proxy serves POST /v1/chat/completions only")
+        if self.path.rstrip("/") not in self.post_paths:
+            self._refuse_unread(404, self.not_found)
             return
         origin = self.headers.get("Origin")
         if origin is not None and not _local_origin(origin):
@@ -1600,6 +1929,11 @@ class _Handler(BaseHTTPRequestHandler):
             #   리바인딩으로 응답까지 읽을 수 있었다. 브라우저는 POST 에 늘 `Origin` 을 붙이고 SDK ·
             #   curl 은 붙이지 않는다. 루프백 출처(로컬 웹 UI)만 받는다.
             self._refuse_unread(403, "requests from a browser page on another origin are refused")
+            return
+        try:
+            self.service.authorize(self.headers)
+        except ProxyError as exc:
+            self._refuse_unread(exc.status, exc.message)
             return
         try:
             length = int(self.headers.get("Content-Length") or 0)
@@ -1625,31 +1959,51 @@ class _Handler(BaseHTTPRequestHandler):
             self._reply(400, {"error": {"message": "body must be a JSON object"}}, {})
             return
 
-        forwarded: dict[str, str] = {}
-        authorization = self.headers.get("Authorization")
-        if authorization and self.service.config.forward_authorization:
-            forwarded["Authorization"] = authorization
+        # 여기부터는 검사에 들어간 요청이다 — 어떻게 끝나든 기록 하나를 남긴다(값은 싣지 않는다).
+        service = self.service
+        trace: dict[str, Any] = {"request_id": uuid.uuid4().hex, "outcome": "refused"}
+        identity = {"X-Garim-Request-Id": trace["request_id"]}
+        started = time.perf_counter()
+        status = 500
         try:
-            status, body, headers = self.service.handle_chat_completions(payload, forwarded)
-        except ProxyError as exc:
-            self._reply(exc.status, {"error": {"message": exc.message, "detail": exc.detail}}, {})
-            return
-        except Exception as exc:  # 검사 실패를 조용히 통과시키지 않는다(§3.6)
-            self._reply(
-                500, {"error": {"message": f"garim proxy failed: {type(exc).__name__}"}}, {}
-            )
-            return
-        if status == 200 and payload.get("stream"):
-            options = payload.get("stream_options")
-            include_usage = isinstance(options, dict) and bool(options.get("include_usage"))
             try:
-                rendered = to_sse(body, include_usage=include_usage)
-            except Exception as exc:  # 끊지 말고 알린다
-                self._reply(502, {"error": {"message": f"cannot stream: {type(exc).__name__}"}}, {})
+                status, body, headers = service.dispatch(payload, self.headers, trace)
+            except ProxyError as exc:
+                status = exc.status
+                error = {"error": {"message": exc.message, "detail": exc.detail}}
+                self._reply(status, error, identity)
                 return
-            self._reply_sse(rendered, headers)
-            return
-        self._reply(status, body, headers)
+            except Exception as exc:  # 검사 실패를 조용히 통과시키지 않는다(§3.6)
+                status = 500
+                trace["outcome"] = "error"
+                error = {"error": {"message": f"garim proxy failed: {type(exc).__name__}"}}
+                self._reply(status, error, identity)
+                return
+            headers = {**headers, **identity}
+            if status == 200 and service.endpoint == "chat.completions" and payload.get("stream"):
+                options = payload.get("stream_options")
+                include_usage = isinstance(options, dict) and bool(options.get("include_usage"))
+                try:
+                    rendered = to_sse(body, include_usage=include_usage)
+                except Exception as exc:  # 끊지 말고 알린다
+                    status = 502
+                    trace["outcome"] = "error"
+                    error = {"error": {"message": f"cannot stream: {type(exc).__name__}"}}
+                    self._reply(status, error, identity)
+                    return
+                self._reply_sse(rendered, headers)
+                return
+            self._reply(status, body, headers)
+        finally:
+            service.recorder.record(service.endpoint, trace, status, time.perf_counter() - started)
+
+
+def serve(service: InspectionService, host: str, port: int, **handler: Any) -> Any:
+    """`service` 하나를 받는 서버를 만든다. `handler` 로 받는 경로와 안내를 바꾼다."""
+    handler_class = type("GarimHandler", (_Handler,), {"service": service, **handler})
+    # ★ 전수 검토 — `::1` 을 루프백으로 받으면서 IPv4 전용 서버로 열어 시작하지 못했다.
+    server_class = _IPv6Server if ":" in host else _Server
+    return server_class((host, port), handler_class)
 
 
 def build_server(
@@ -1659,13 +2013,11 @@ def build_server(
     port: int = 8080,
     l1_backend: L1Backend | None = None,
     l2_backend: L2Backend | None = None,
+    audit: AuditLog | None = None,
 ) -> Any:
     """기본값은 `127.0.0.1` 이다 — 다른 `host` 를 넘기면 그 주소에 그대로 바인드한다."""
-    service = ProxyService(config, l1_backend=l1_backend, l2_backend=l2_backend)
-    handler = type("GarimProxyHandler", (_Handler,), {"service": service})
-    # ★ 전수 검토 — `::1` 을 루프백으로 받으면서 IPv4 전용 서버로 열어 시작하지 못했다.
-    server_class = _IPv6Server if ":" in host else _Server
-    return server_class((host, port), handler)
+    service = ProxyService(config, l1_backend=l1_backend, l2_backend=l2_backend, audit=audit)
+    return serve(service, host, port)
 
 
 _BUSY = (

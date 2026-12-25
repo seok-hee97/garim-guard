@@ -724,6 +724,57 @@ def test_repeated_keys_in_tool_arguments_are_refused() -> None:
     assert recorder.calls == []
 
 
+def test_tool_arguments_with_an_unreadable_number_are_refused() -> None:
+    """★ 0.2.0 독립 검토 — 4,300자리 넘는 정수는 파이썬이 읽지 않는다. 500 으로 답했다."""
+    recorder = _Recorder()
+    arguments = '{"n": ' + "9" * 5_000 + ', "to": "kim\\u0040example.test"}'
+    with pytest.raises(ProxyError, match="too long to read") as refused:
+        _service(recorder).handle_chat_completions(_tool_history(arguments), {})
+    assert refused.value.status == 400
+    assert recorder.calls == []
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        '{"n": ' + "9" * 5_000 + ', "to": "<EMAIL_1>"}',
+        "[" * 100_000 + '"<EMAIL_1>"' + "]" * 100_000,
+        "[" * 400 + '"<EMAIL_1>"' + "]" * 400,
+    ],
+)
+def test_unreadable_arguments_in_a_reply_do_not_break_the_reply(arguments: str) -> None:
+    """★ 0.2.0 독립 검토 — 답의 도구 호출 인자를 되돌리다 예외가 새어 500 이 됐다."""
+    from garim.mask.vault import Vault
+    from garim.proxy import _restore_arguments
+
+    vault = Vault()
+    assert vault.token_for('kim"@example.test', "EMAIL") == "<EMAIL_1>"
+    restored, missing = _restore_arguments(arguments, vault)
+    if restored == arguments:
+        assert missing, "토큰이 남았으면 남았다고 알린다"
+    else:  # 읽을 수 있었다 — 값은 JSON 문자열로 들어가야 한다(따옴표가 구조를 바꾸지 않게)
+        assert not missing and 'kim\\"@example.test' in restored
+    assert _restore_arguments("[" * 100_000, vault) == ("[" * 100_000, False)
+
+
+def test_a_reply_with_unreadable_arguments_still_reaches_the_app() -> None:
+    arguments = '{"n": ' + "9" * 5_000 + ', "to": "<EMAIL_1>"}'
+
+    def upstream(path: str, payload: dict[str, Any], headers: dict[str, str]) -> Any:
+        call = {"id": "c9", "type": "function", "function": {"name": "f", "arguments": arguments}}
+        message = {"role": "assistant", "content": "<EMAIL_1> 로 보냅니다", "tool_calls": [call]}
+        return {"choices": [{"message": message}]}
+
+    status, body, headers = _service(upstream).handle_chat_completions(
+        _request(("user", "kim@example.test 로 보내줘")), {}
+    )
+    assert status == 200
+    message = body["choices"][0]["message"]
+    assert message["content"] == "kim@example.test 로 보냅니다"
+    assert message["tool_calls"][0]["function"]["arguments"] == arguments
+    assert "vault_restore_miss" in headers["X-Garim-Degraded-Reasons"]
+
+
 def test_deeply_nested_request_is_a_client_error() -> None:
     recorder = _Recorder()
     nested: Any = "kim@example.test"

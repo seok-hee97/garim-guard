@@ -23,6 +23,10 @@
 불러 결과를 받는 가림 쪽 경계(시작 실패 시 종료 코드 4, 실행 중 실패 시 `degraded`)는 범위 안이다.
 개선 제안은 일반 이슈로 받는다.
 
+LiteLLM 가드레일 서버(`garim guardrail`)는 실험 기능이다. 신고는 같은 길로 받고 고친다. 다만
+게이트웨이가 가림에 넘기지 않은 자리와 묻지 않은 요청, [docs/OPERATIONS.md](docs/OPERATIONS.md) 5절에
+적힌 빈틈은 알려진 한계다([docs/THREAT_MODEL.md](docs/THREAT_MODEL.md) 3절 머리말).
+
 ## 지원 버전
 
 연구 프로토타입(Alpha)이다. 최신 릴리스만 고친다.

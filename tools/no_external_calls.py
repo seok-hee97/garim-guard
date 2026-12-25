@@ -89,6 +89,7 @@ def _docx(text: str) -> bytes:
 def main() -> int:
     from garim import Inspector, Segment
     from garim.attachments import extract_document
+    from garim.guardrail import GuardrailConfig, GuardrailService
     from garim.proxy import ProxyConfig, ProxyService
 
     # Inspector 생성은 정책 YAML 을 읽으므로 봉인 밖에서 한 번 만든다.
@@ -103,6 +104,9 @@ def main() -> int:
         ),
         sender=lambda path, payload, headers: {"choices": [{"message": {"content": "ok"}}]},
     )
+    # 가드레일 서버(`garim guardrail`)는 상류가 없다 — 가림도 복원도 봉인 안에서 끝나야 한다.
+    guard = GuardrailService(GuardrailConfig(policy_path="config/policy.yaml"))
+    call = "0f8fad5b-d9cb-469f-a165-70867728950e"
     attached = {
         "model": "x",
         "messages": [
@@ -154,6 +158,12 @@ def main() -> int:
         status, _, headers = stub.handle_chat_completions(attached, {})
         assert status == 200 and headers["X-Garim-Verdict"] == "mask", (status, headers)
         checked += 1
+        asked = {"input_type": "request", "litellm_call_id": call}
+        _, answer, _ = guard.handle({**asked, "texts": ["제 번호는 010-1234-5678 입니다"]})
+        assert answer.get("texts") == ["제 번호는 <PHONE_1> 입니다"], answer
+        _, answer, _ = guard.handle({**asked, "input_type": "response", "texts": ["<PHONE_1>"]})
+        assert answer.get("texts") == ["010-1234-5678"], answer
+        checked += 2
 
     if attempts:
         print("FAIL — 검사 경로가 네트워크를 시도했다:")

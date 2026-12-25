@@ -21,8 +21,9 @@ OUTBOUND = (
     "train/translate_with_gemini.py",  # deepset 번역 — 공개 데이터만
 )
 # L2 판정기(`garim/detect/l2.py`)는 목록에 없다 — 루프백만 받고(생성 시점 거부) TLS 가 없다.
-# 프록시 왕복 하네스도 루프백의 가림 프록시만 부른다. 둘 다 환경 변수 프록시를 끈 opener 다.
-LOOPBACK_ONLY = ("garim/detect/l2.py", "bench/proxy_e2e.py")
+# 프록시 왕복 하네스는 루프백의 가림 프록시만, LiteLLM 연동 하네스는 자기가 루프백에 띄운 LiteLLM 만
+# 부른다. 셋 다 환경 변수 프록시를 끈 opener 다.
+LOOPBACK_ONLY = ("garim/detect/l2.py", "bench/proxy_e2e.py", "bench/litellm_e2e.py")
 # 프록시는 리다이렉트를 따르지 않으려고 `build_opener(…, HTTPSHandler(context=…))` 를 쓴다.
 _URLOPEN = re.compile(r"urlopen\(|build_opener\(")
 

@@ -140,7 +140,7 @@ garim proxy --upstream https://generativelanguage.googleapis.com/v1beta/openai  
 
 macOS 의 python.org 빌드에서 L0 만 설치(`pip install garim-guard`)했다면 상류 HTTPS 가 `CERTIFICATE_VERIFY_FAILED` 로 실패할 수
 있다 — `pip install certifi` 로 해결한다(`[l1]` 설치에는 이미 들어 있다). 루프백이 아닌 `--host` 로 띄우면
-경고를 낸다 — 그 포트에 닿는 누구나 사용자의 키로 요청을 보낼 수 있다.
+경고를 낸다 — 프록시에는 인증이 없어서, 그 포트에 닿는 누구나 프록시를 거쳐 상류로 요청을 보낼 수 있다.
 
 - 본문뿐 아니라 요청에 실린 문자열 값을 전부 검사 · 마스킹한다.
   - 도구 인자, 도구 결과, `tools` 설명, `prediction`, `user`, 메시지 `name`, 파일 이름, URL, 값 안의 JSON 키
@@ -214,6 +214,7 @@ macOS 의 python.org 빌드에서 L0 만 설치(`pip install garim-guard`)했다
   - 응답에서는 `content` · `refusal` · 추론 본문 · 도구 인자의 토큰을 원문으로 복원한다.
   - 상류의 리다이렉트는 따라가지 않는다. 따라가면 사용자의 키가 다른 호스트로 간다.
   - 받는 경로는 `POST /v1/chat/completions` 하나다(`/v1` 없는 `/chat/completions` 도 같은 경로로 받는다).
+    그 밖에 `GET /health` · `/ready` · `/metrics` 로 상태와 건수를 답한다(요청의 내용은 없다).
   - 브라우저가 보낸 요청은 `Origin` 이 루프백(`localhost` · `*.localhost` · `127.x.x.x` · `[::1]` · `0.0.0.0`)이거나
     웹 사이트가 가질 수 없는 앱 출처(브라우저 확장 · 웹뷰 · `tauri://` 같은 앱 스킴)일 때만 받는다(다른 출처와
     `null` 은 403). 사용자가 연 웹 페이지가 프록시로 요청을 보내지 못하게 한다. `Origin` 이 없는 SDK · curl
@@ -226,6 +227,31 @@ macOS 의 python.org 빌드에서 L0 만 설치(`pip install garim-guard`)했다
 - 공격 · 기밀 표식 · 형식을 모르는 고엔트로피 시크릿(`L-SEC-05`)은 기본 정책에서 `warn`(전달하고
   `X-Garim-Verdict` 헤더로 알림)이다. 조직 게이트웨이로 막아야 하면
   엄격 프로필 — `garim --policy strict proxy ...`(인젝션 · 유출 · 기밀 표식이 `block`).
+
+### 운영 — 기록 · 관찰 모드 · LiteLLM 게이트웨이
+
+```bash
+# 무엇을 가리고 막았는지 남긴다 — 판정과 탐지 코드별 건수만, 원문은 없다
+garim proxy --upstream https://api.openai.com/v1 --audit-dir ~/garim-audit
+
+# 막기 전에 영향부터 잰다 — 판정을 기록만 하고 가리지도 막지도 않는다(보호가 꺼진 상태다)
+garim --policy strict proxy --upstream https://api.openai.com/v1 --observe --audit-dir ~/garim-audit
+
+# LiteLLM 게이트웨이에 가드레일로 꽂는다(실험) — 이 서버는 검사해서 답만 하고 아무 데도 보내지 않는다
+GARIM_GUARDRAIL_API_KEY=... garim --policy strict guardrail          # 127.0.0.1:8081
+```
+
+- 감사 이벤트는 날짜별 JSONL 이다. 원문 · 가린 글 · 볼트 값 · 탐지 위치 · 사용자 식별자는 쓰지 않는다.
+- L1 이 시간 안에 답하지 못한 요청처럼 건너뛴 검사가 있는 것을 내보내지 않으려면 정책에
+  `degraded: {min_verdict: block}` 을 둔다(기본은 `degraded` 로 알리고 통과).
+- LiteLLM 연동은 **실험 기능이고, 지원하는 경로는 Chat Completions 다** — 가림 · 복원(스트리밍 포함)을
+  LiteLLM 1.115.0 으로 확인했다. 게이트웨이가 넘겨준 것만 보고, 가린 것을 돌려줄 수 없는 자리(첨부 · 메시지의
+  다른 필드 · 옛 `function_call`)에 값이 있으면 막는다 — 프록시와 다른 점이다. 가린 값은 호출 ID 와
+  게이트웨이의 키로 묶여, 다른 키의 사용자가 같은 호출 ID 를 써도 닿지 않는다. 다른 경로는
+  [docs/OPERATIONS.md](https://github.com/seok-hee97/garim-guard/blob/main/docs/OPERATIONS.md) 5절을 먼저
+  읽는다.
+- 이벤트 형식, 메트릭 목록, LiteLLM 설정과 확인한 범위는
+  [docs/OPERATIONS.md](https://github.com/seok-hee97/garim-guard/blob/main/docs/OPERATIONS.md) 에 있다.
 
 ### 라이브러리
 
@@ -346,6 +372,29 @@ GARIM_NAME_LIST=names.txt garim --l1-backend examples/backends/l1_name_list.py:b
   보일 수 있다.
 - PDF 를 읽는 자식 프로세스의 감사 훅은 파이썬 코드가 거치는 소켓 · 프로세스 실행만 막는다 — 샌드박스가
   아니다.
+- LiteLLM 가드레일 서버(`garim guardrail`)는 실험 기능이고, 위협 모델의 "막는다" 보증 밖이다 — 0.2.0 의
+  독립 검토 세 차례에서 이 경로의 결함이 차례마다 나왔다
+  ([docs/THREAT_MODEL.md](https://github.com/seok-hee97/garim-guard/blob/main/docs/THREAT_MODEL.md) 3절).
+  보낼 요청 전체를 가림이 직접 보고 고쳐야 하면 프록시를 쓴다.
+- 가드레일 서버는 게이트웨이가 넘겨준 것만 본다. LiteLLM 1.115.0 은 글 파트도 도구 호출도 없는 요청(이미지 ·
+  파일만 든 메시지)에는 가드레일을 부르지 않는다 — 그 첨부와 같은 요청의 `tools` 설명이 검사 없이 나간다.
+  요청 최상위의 다른 필드는 오지 않고, LiteLLM 에 `forward_messages_as_sent: true` 를 주지 않으면 메시지의
+  본문 밖 필드(`name` 등)는 검사 없이 상류로 간다. 스트리밍 답의 토큰은 LiteLLM 에 `streaming_transform_mode: incremental_diff` 를 줘야 되돌리고,
+  그때도 스트리밍의 도구 호출 인자는 토큰 그대로다. 가린 것을 돌려줄 수 없는 자리(첨부 · 메시지의 다른
+  필드 · 도구 호출의 이름과 인자 밖의 키 · 옛 `function_call`)의 값은 가리는 대신 막는다. 정규 꼴이 아닌
+  data URL 로 실은 이미지(패딩을 뗀 base64 · URL-safe 알파벳 · base64 가 아닌 SVG 등)는 값이 없어도 막힌다.
+  8MiB 를 넘는 호출은 413 으로 거절한다 — LiteLLM 이 이미지를 두 번 실어 보내 3MB 남짓한 이미지 하나로
+  넘고, 게이트웨이를 `fail_on_error: false` 로 두면 그 요청은 검사 없이 나간다. 게이트웨이의 키
+  하나를 여럿이 나눠 쓰거나 게이트웨이에 인증이 없으면, 같은 호출 ID 를 쓰는 사용자들을 가림이 구분하지
+  못한다.
+- 가드레일 서버가 지원하는 경로는 Chat Completions 다(LiteLLM 1.115.0 으로 확인). Responses API · Anthropic
+  Messages 는 LiteLLM 이 요청을 바꿔서 넘겨, 옮기지 않는 자리(Responses 의 추론 요약 등)의 값이 검사 없이
+  나갈 수 있고 스트리밍은 확인하지 않았다. 검열(`/v1/moderations`) 경로에서는 LiteLLM 이 가드레일을 부르지
+  않는다. 이미지 생성 · 음성 합성처럼 LiteLLM 이 호출 ID 없이 넘기는 경로는 가릴 값이 있으면 막는다 — 이미지
+  생성에서 LiteLLM 이 가린 글을 받고도 원문을 보내기 때문이다.
+- 관찰 모드(`--observe`)에서는 아무것도 가리거나 막지 않는다. 감사 이벤트 파일은 로컬 파일일 뿐 변조를 막지
+  않고, 누가 보낸 요청인지는 담지 않는다. `--audit-dir` 로 준 디렉터리가 이미 있고 그룹 · 다른 사용자가 쓸 수
+  있으면 뜨지 않는다.
 - AWS 키 규칙은 숫자가 든 `AKIA` · `ASIA` + 16자를, 글자만인 것은 앞뒤가 대문자 · 숫자가 아닐 때 키로
   본다. 공백을 지운 보기에서는 공백이 있던 정규화본의 경계와 나눈 모양(한 글자씩 · 두 조각 · 같은 크기 묶음 ·
   가운데 묶음이 모두 네 자 이상의 글자 + 숫자이거나 첫 묶음 뒤에 다섯 자 이상인 묶음이 있고 가운데 묶음에
@@ -391,7 +440,9 @@ GARIM_NAME_LIST=names.txt garim --l1-backend examples/backends/l1_name_list.py:b
 | 문서 | 내용 |
 |---|---|
 | [docs/SUMMARY.md](https://github.com/seok-hee97/garim-guard/blob/main/docs/SUMMARY.md) | 외부 검토용 요약 |
-| [docs/DESIGN.md](https://github.com/seok-hee97/garim-guard/blob/main/docs/DESIGN.md) | 설계 단일 출처 — 위협 모델, 탐지 계층, 모델 선택, 평가 계획 |
+| [docs/DESIGN.md](https://github.com/seok-hee97/garim-guard/blob/main/docs/DESIGN.md) | 설계 단일 출처 — 탐지 계층, 모델 선택, 평가 계획 |
+| [docs/THREAT_MODEL.md](https://github.com/seok-hee97/garim-guard/blob/main/docs/THREAT_MODEL.md) | 위협 모델 — 지키는 것 · 막지 않는 것 · 표준 대응 · 출시 기준 |
+| [docs/OPERATIONS.md](https://github.com/seok-hee97/garim-guard/blob/main/docs/OPERATIONS.md) | 운영 — 감사 이벤트 · 메트릭 · 관찰 모드 · LiteLLM 가드레일 연동 |
 | [docs/RESULTS.md](https://github.com/seok-hee97/garim-guard/blob/main/docs/RESULTS.md) · [RESULTS_L1.md](https://github.com/seok-hee97/garim-guard/blob/main/docs/RESULTS_L1.md) · [RESULTS_L1_R2.md](https://github.com/seok-hee97/garim-guard/blob/main/docs/RESULTS_L1_R2.md) | 학습 전 · 첫 학습 · 2차 학습 판정 |
 | [docs/README.md](https://github.com/seok-hee97/garim-guard/blob/main/docs/README.md) | 문서 전체 지도 |
 

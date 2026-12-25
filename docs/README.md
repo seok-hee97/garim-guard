@@ -10,13 +10,15 @@
 | [SUMMARY.md](SUMMARY.md) | 외부 검토용 요약 — 무엇을 왜 만들었고 지금 어디까지 왔는가 |
 | [../README.md](../README.md) | 설치 · 사용법 · 성능 요약 |
 | [INTEGRATION.md](INTEGRATION.md) | 외부 모델 연결 — 로컬 LLM · ONNX 폴더 · 파이썬 백엔드 계약과 예시, 같은 셋으로 재는 법 |
+| [OPERATIONS.md](OPERATIONS.md) | 운영 — 감사 이벤트 · 상태와 메트릭 · 관찰 모드 · 덜 본 요청의 최소 판정 · LiteLLM 가드레일 연동과 확인한 범위 |
 | [MODEL_CARD_L1.md](MODEL_CARD_L1.md) | 배포 L1 모델 카드 — 데이터 · 교사 · 결과 · 한계 |
 
 ## 설계
 
 | 문서 | 내용 |
 |---|---|
-| [DESIGN.md](DESIGN.md) | **설계 단일 출처.** 위협 모델, L0 · L1 · L2 계층, 정규화, 모델 · 라이선스 선택, 학습 · 평가 계획, 검토 기록 |
+| [DESIGN.md](DESIGN.md) | **설계 단일 출처.** L0 · L1 · L2 계층, 정규화, 모델 · 라이선스 선택, 학습 · 평가 계획, 검토 기록 |
+| [THREAT_MODEL.md](THREAT_MODEL.md) | 위협 모델 — 무엇을 누구로부터 지키고 무엇을 막지 않는가, 표준 대응표, 출시 기준 |
 | [LABELING_GUIDE.md](LABELING_GUIDE.md) | 사람 검수를 할 때의 공격 라벨 기준 |
 | [L2_EVALUATION.md](L2_EVALUATION.md) | L2 축별 평가 현황 — 파인튜닝 없이 얻은 것(2026-08) |
 | [probes/](probes/) | 설계 부록 A 의 검증 스크립트 — 체크섬 · 오탐원 · 정규화 · 오프셋 · 볼트 · 토큰 효율. CI 가 돌린다 |

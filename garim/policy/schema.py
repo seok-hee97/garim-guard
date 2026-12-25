@@ -198,6 +198,26 @@ class AttachmentPolicy(BaseModel):
     uninspected: Literal["allow", "warn", "block"] = "allow"
 
 
+class DegradedPolicy(BaseModel):
+    """검사가 다 되지 않았을 때(`degraded`)의 **최소** 판정.
+
+    L1 이 시간 안에 답하지 못하거나(`l1_timeout` · `l1_busy`) 오류를 내면(`l1_error:*`) 기본은 L0
+    결과를 그대로 쓰고 `degraded` 로만 알린다(DESIGN §3.6 — 검사기가 앱을 멈추면 사용자가 끈다).
+    조직의 게이트웨이처럼 "덜 본 것은 내보내지 않는다" 가 맞는 자리에서는 `block` 으로 올린다.
+
+    - `allow`(기본) — 지금까지와 같다. 사유마다 정해진 바닥(입력 절단 · L0 오류는 block, L2 오류 ·
+      청크 상한은 warn)은 그대로 적용된다.
+    - `warn` — 덜 본 요청은 적어도 warn.
+    - `block` — 덜 본 요청은 막는다(fail-closed).
+
+    올리기만 한다 — 이 값으로 판정이 낮아지지는 않는다. 첨부를 못 읽은 경우는 `attachments` 가
+    따로 정한다.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+    min_verdict: Literal["allow", "warn", "block"] = "allow"
+
+
 class PolicyConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
     version: Literal[1] = 1
@@ -210,6 +230,7 @@ class PolicyConfig(BaseModel):
     origin_policy: OriginPolicy = Field(default_factory=OriginPolicy)
     custom_patterns: list[CustomPattern] = Field(default_factory=list)
     attachments: AttachmentPolicy = Field(default_factory=AttachmentPolicy)
+    degraded: DegradedPolicy = Field(default_factory=DegradedPolicy)
 
     @field_validator("content_type_policy", mode="before")
     @classmethod

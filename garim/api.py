@@ -39,6 +39,8 @@ _L2_COOLDOWN_SECONDS = 30.0
 _MASK_ROUNDS = 4
 # JSON 의 `\ud800` 처럼 짝이 없는 surrogate — UTF-8 로 인코딩할 수 없는 유일한 str 코드 포인트다.
 _LONE_SURROGATE = re.compile("[\ud800-\udfff]")
+# 검사를 건너뛰지 않고 개수만 알리는 강등 사유 — `degraded.min_verdict` 가 올리지 않는다.
+_COUNT_ONLY_REASONS = frozenset({"segment_cap_exceeded"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -358,6 +360,18 @@ class Inspector:
             verdict = "warn"
         if forced_block:
             verdict = "block"
+        # 덜 본 요청의 최소 판정(`degraded.min_verdict`) — 올리기만 한다. 기본값 allow 는 아무것도
+        # 바꾸지 않는다.
+        # ★ 독립 검토 — `degraded` 면 모두 올려서, `min_verdict: block` 인 게이트웨이에서 메시지가
+        #   64개를 넘는 대화가 전부 막혔다. `segment_cap_exceeded` 는 개수만 알리는 사유다 — 그때도
+        #   L0 는 전량 돌고, L1 이 덜 본 것은 `l1_chunk_cap` 이 따로 알린다. 건너뛴 검사가 있을
+        #   때만 올린다.
+        floor = self.policy.config.degraded.min_verdict
+        unseen = degraded and not (
+            degraded_reasons and set(degraded_reasons) <= _COUNT_ONLY_REASONS
+        )
+        if unseen and SEVERITY[verdict] < SEVERITY[floor]:
+            verdict = floor
 
         masked_text: str | None = None
         masked_segments: list[str] | None = None

@@ -161,7 +161,49 @@ def _build_parser() -> argparse.ArgumentParser:
         dest="forward_authorization",
         help="클라이언트의 Authorization 헤더를 상류로 넘기지 않는다",
     )
+    _serving_arguments(proxy)
+
+    # 게이트웨이(LiteLLM)의 가드레일로 꽂는다 — 이 서버는 검사하고 답만 한다. 상류가 없다.
+    guardrail = subparsers.add_parser(
+        "guardrail", help="LiteLLM Generic Guardrail API 서버 실행 (docs/OPERATIONS.md)"
+    )
+    guardrail.add_argument("--host", default="127.0.0.1", help="기본값은 루프백이다")
+    guardrail.add_argument("--port", type=_port, default=8081)
+    guardrail.add_argument(
+        "--vault-ttl",
+        type=float,
+        default=900.0,
+        metavar="SECONDS",
+        help="요청에서 가린 값을 응답에서 되돌리려고 메모리에 두는 시간(마지막으로 쓴 뒤부터)",
+    )
+    _serving_arguments(guardrail)
     return parser
+
+
+def _days(value: str) -> int:
+    if not value.isdigit() or not 1 <= int(value) <= 36500:
+        raise argparse.ArgumentTypeError(f"days must be 1-36500: {value!r}")
+    return int(value)
+
+
+def _serving_arguments(parser: argparse.ArgumentParser) -> None:
+    """프록시와 가드레일 서버가 같이 받는 운영 옵션."""
+    parser.add_argument(
+        "--audit-dir",
+        metavar="DIR",
+        help="감사 이벤트를 날짜별 JSONL 로 남길 디렉터리(판정 · 탐지 코드별 건수만, 원문 없음)",
+    )
+    parser.add_argument(
+        "--audit-retention-days",
+        type=_days,
+        metavar="DAYS",
+        help="이보다 오래된 감사 파일(garim-audit-날짜.jsonl)을 지운다. 생략하면 지우지 않는다",
+    )
+    parser.add_argument(
+        "--observe",
+        action="store_true",
+        help="관찰 모드 — 판정을 기록만 하고 가리지도 막지도 않는다(도입 전 영향 확인용)",
+    )
 
 
 def _exit_code(result: CheckResult) -> int:
@@ -396,6 +438,162 @@ def _l2_backend(args: argparse.Namespace) -> L2Backend | None:
     return LocalChatL2Backend(args.l2_endpoint, args.l2_model, timeout_seconds=args.l2_timeout)
 
 
+_GUARDRAIL_KEY_ENV = "GARIM_GUARDRAIL_API_KEY"
+# 루프백이 아닌 주소에 띄울 때 받는 키의 최소 길이.
+_GUARDRAIL_KEY_MIN = 16
+
+
+def _serve(
+    args: argparse.Namespace, l1_backend: L1Backend | None, l2_backend: L2Backend | None
+) -> int:
+    """`garim proxy` · `garim guardrail` — 서버를 띄우고 끝날 때까지 돈다."""
+    name = f"garim {args.command}"
+    if args.audit_retention_days is not None and args.audit_dir is None:
+        raise ValueError("--audit-retention-days needs --audit-dir")
+    audit = None
+    if args.audit_dir is not None:
+        from garim.audit import AuditLog
+
+        audit = AuditLog(args.audit_dir, retention_days=args.audit_retention_days)
+    try:
+        api_key = None
+        if args.command == "proxy":
+            from garim.proxy import ProxyConfig, build_server
+
+            server = build_server(
+                ProxyConfig(
+                    upstream_base_url=args.upstream,
+                    policy_path=args.policy,
+                    mode=args.mode,
+                    forward_authorization=args.forward_authorization,
+                    timeout_seconds=args.upstream_timeout,
+                    streaming=args.streaming,
+                    l1_model_dir=args.l1_model_dir,
+                    l1_model_file=args.l1_model_file,
+                    observe=args.observe,
+                ),
+                host=args.host,
+                port=args.port,
+                l1_backend=l1_backend,
+                l2_backend=l2_backend,
+                audit=audit,
+            )
+        else:
+            from garim.guardrail import GuardrailConfig, build_guardrail_server
+
+            # 키는 환경 변수로만 받는다 — 명령줄 인자는 `ps` 에 보인다.
+            api_key = os.environ.get(_GUARDRAIL_KEY_ENV)
+            if api_key is not None and not api_key.strip():
+                raise ValueError(f"{_GUARDRAIL_KEY_ENV} is set but empty")
+            if api_key is None and args.host not in _LOOPBACK_HOSTS:
+                # 이 서버는 가린 값을 메모리에 두고 호출 ID 로 되돌려 준다. 호출 ID 는 비밀이 아니다
+                # (게이트웨이가 응답 헤더 · 로그에 싣는다) — 키 없이 다른 호스트에 열지 않는다.
+                raise ValueError(
+                    f"{args.host} is not loopback: set {_GUARDRAIL_KEY_ENV} to serve the guardrail "
+                    "beyond this machine (it restores masked values by call id)"
+                )
+            if (
+                api_key is not None
+                and len(api_key) < _GUARDRAIL_KEY_MIN
+                and args.host not in _LOOPBACK_HOSTS
+            ):
+                # 루프백 밖에서는 이 키가 유일한 문이다 — 한 글자짜리 키도 받았다.
+                raise ValueError(
+                    f"{_GUARDRAIL_KEY_ENV} is shorter than {_GUARDRAIL_KEY_MIN} characters: "
+                    "use a random key (openssl rand -hex 32) to serve beyond this machine"
+                )
+            server = build_guardrail_server(
+                GuardrailConfig(
+                    policy_path=args.policy,
+                    mode=args.mode,
+                    l1_model_dir=args.l1_model_dir,
+                    l1_model_file=args.l1_model_file,
+                    observe=args.observe,
+                    api_key=api_key,
+                    vault_ttl_seconds=args.vault_ttl,
+                ),
+                host=args.host,
+                port=args.port,
+                l1_backend=l1_backend,
+                l2_backend=l2_backend,
+                audit=audit,
+            )
+    except BaseException:
+        if audit is not None:
+            audit.close()
+        raise
+    try:
+        # L2 는 thorough 에서만 돈다 — interactive 배너에 L2 를 적으면 거짓이다(전수 검토).
+        layers = "+".join(
+            layer
+            for layer, present in (
+                ("L0", True),
+                ("L1", l1_backend is not None),
+                ("L2", l2_backend is not None and args.mode == "thorough"),
+            )
+            if present
+        )
+        bound_host, bound_port = server.server_address[:2]
+        display_host = f"[{bound_host}]" if ":" in str(bound_host) else bound_host
+        base = f"http://{display_host}:{bound_port}"
+        details = f"mode={args.mode}, layers={layers}"
+        if audit is not None:
+            details += f", audit={audit.directory}"
+        if args.command == "proxy":
+            print(f"{name}: {base}/v1 -> {args.upstream} ({details})", file=sys.stderr)
+        else:
+            from garim.guardrail import GUARDRAIL_PATH
+
+            # 환경 변수가 아니라 뜬 서버의 설정을 보고 적는다 — 키가 전해지지 않았는데 `on` 이라고
+            # 찍으면 열린 서버를 닫힌 줄 안다.
+            keyed = server.RequestHandlerClass.service.config.api_key is not None
+            details += f", api_key={'on' if keyed else 'off'}"
+            print(f"{name}: {base}{GUARDRAIL_PATH} ({details})", file=sys.stderr)
+            print(
+                f"{name}: note — experimental. It sees only what the gateway hands over; the "
+                "supported route is Chat Completions (docs/OPERATIONS.md).",
+                file=sys.stderr,
+            )
+        if args.observe:
+            # 관찰 모드는 보호가 꺼진 상태다 — 조용히 켜져 있으면 안 된다.
+            print(
+                f"{name}: WARNING — observe mode: verdicts are recorded only. "
+                "NOTHING IS MASKED OR BLOCKED.",
+                file=sys.stderr,
+            )
+            if audit is None:
+                print(
+                    f"{name}: warning — observe mode without --audit-dir keeps only counters "
+                    "(GET /metrics)",
+                    file=sys.stderr,
+                )
+        if l2_backend is not None and args.mode != "thorough":
+            print(
+                f"{name}: warning — L2 is configured but runs only with --mode thorough",
+                file=sys.stderr,
+            )
+        if args.host not in _LOOPBACK_HOSTS:
+            if args.command == "proxy":
+                # 프록시는 인증 없이 받은 요청을 사용자의 Authorization 헤더째 상류로 보낸다.
+                reach = "anyone who can reach this port can send requests through it"
+            else:
+                reach = (
+                    "requests are checked against the API key but travel unencrypted; "
+                    "put TLS in front or keep it on a private network"
+                )
+            print(f"{name}: warning — {args.host} is not loopback; {reach}", file=sys.stderr)
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            pass
+        finally:
+            server.server_close()
+        return 0
+    finally:
+        if audit is not None:
+            audit.close()
+
+
 def main(argv: list[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
     try:
@@ -408,62 +606,8 @@ def main(argv: list[str] | None = None) -> int:
             _print_result(result, as_json=args.as_json)
             return _exit_code(result)
 
-        if args.command == "proxy":
-            from garim.proxy import ProxyConfig, build_server
-
-            config = ProxyConfig(
-                upstream_base_url=args.upstream,
-                policy_path=args.policy,
-                mode=args.mode,
-                forward_authorization=args.forward_authorization,
-                timeout_seconds=args.upstream_timeout,
-                streaming=args.streaming,
-                l1_model_dir=args.l1_model_dir,
-                l1_model_file=args.l1_model_file,
-            )
-            server = build_server(
-                config,
-                host=args.host,
-                port=args.port,
-                l1_backend=l1_backend,
-                l2_backend=l2_backend,
-            )
-            # L2 는 thorough 에서만 돈다 — interactive 배너에 L2 를 적으면 거짓이다(전수 검토).
-            layers = "+".join(
-                name
-                for name, present in (
-                    ("L0", True),
-                    ("L1", l1_backend is not None),
-                    ("L2", l2_backend is not None and args.mode == "thorough"),
-                )
-                if present
-            )
-            bound_host, bound_port = server.server_address[:2]
-            display_host = f"[{bound_host}]" if ":" in str(bound_host) else bound_host
-            print(
-                f"garim proxy: http://{display_host}:{bound_port}/v1 -> {args.upstream} "
-                f"(mode={args.mode}, layers={layers})",
-                file=sys.stderr,
-            )
-            if l2_backend is not None and args.mode != "thorough":
-                print(
-                    "garim proxy: warning — L2 is configured but runs only with --mode thorough",
-                    file=sys.stderr,
-                )
-            if args.host not in _LOOPBACK_HOSTS:
-                # 프록시는 인증 없이 받은 요청을 사용자의 Authorization 헤더째 상류로 보낸다.
-                print(
-                    f"garim proxy: warning — {args.host} is not loopback; anyone who can reach "
-                    "this port can send requests through it",
-                    file=sys.stderr,
-                )
-            try:
-                server.serve_forever()
-            except KeyboardInterrupt:
-                pass
-            finally:
-                server.server_close()
-            return 0
+        if args.command in {"proxy", "guardrail"}:
+            return _serve(args, l1_backend, l2_backend)
 
         highest = 0
         seen = 0

@@ -17,6 +17,14 @@ _TOKEN = re.compile(
 )
 
 
+# 조각으로 오는 글(스트리밍)의 끝 — 둘 다 `_TOKEN` 과 같은 글자 집합을 쓴다.
+# 덜 온 토큰: `<` · `<PHO` · `<PHONE_` · `<PHONE_1` 처럼 글자가 더 오면 토큰이 될 수 있는 끝.
+_TOKEN_HEAD = re.compile(r"<\s*(?:[A-Z][A-Z0-9_]*\s*(?:_\s*\d{0,9}\s*)?)?", re.IGNORECASE)
+# 토큰 바로 뒤에서 끝난 조사(또는 `으로` 의 `으`) — 다음 글자를 봐야 교정이 정해진다.
+_TOKEN_TAIL = re.compile(
+    r"<\s*[A-Z][A-Z0-9_]*\s*_\s*\d{1,9}\s*>(이|가|을|를|은|는|과|와|으로|로|으)", re.IGNORECASE
+)
+
 # 입력의 토큰 모양 글자를 피해 번호를 매길 때 따라가는 상한 — 발급 번호가 9자리를 넘지 않게.
 _RESERVE_CEILING = 10**8
 
@@ -142,6 +150,29 @@ class Vault:
             return value + (particle or "")
 
         return _TOKEN.sub(replace, text), missing
+
+    def restore_stream(self, text: str) -> tuple[str, bool, int]:
+        """지금까지 모인 글을 복원하고, 복원한 글의 끝에서 **아직 내보내면 안 되는** 글자 수를 준다.
+
+        글이 조각으로 오면 이미 내보낸 글자는 고칠 수 없다. 그래서 글자가 더 와야 정해지는 끝은
+        붙잡아 둔다 — 덜 온 토큰(`<PHO`)과, 토큰 바로 뒤에서 끝난 조사다. 조사는 다음 글자에 따라
+        교정이 달라진다(`<PERSON_1>과` 는 `김철수와` 가 되지만 `과장님` 이 이어지면 그대로 둔다).
+
+        돌려준 글에서 끝의 그 글자 수를 뺀 앞부분은, 뒤에 어떤 글이 더 붙어도 바뀌지 않는다.
+        글이 끝났으면(마지막 조각) 붙잡지 않고 다 내보낸다 — 그때의 복원이 최종이다.
+        """
+        restored, missing = self.restore_with_status(text)
+        opened = text.rfind("<")
+        if opened == -1:
+            return restored, missing, 0
+        if _TOKEN_HEAD.fullmatch(text, opened) is not None:
+            # 덜 온 토큰은 복원되지 않고 끝에 그대로 있다.
+            return restored, missing, len(text) - opened
+        tail = _TOKEN_TAIL.fullmatch(text, opened)
+        if tail is None:
+            return restored, missing, 0
+        settled, _ = self.restore_with_status(text[: tail.start(1)])
+        return restored, missing, len(restored) - len(settled)
 
 
 def mask_text(

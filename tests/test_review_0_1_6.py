@@ -931,6 +931,24 @@ def test_a_lone_surrogate_reaches_the_app_through_the_server() -> None:
     assert json.loads(payload)["choices"][0]["message"]["content"] == "x\ud800y"
 
 
+@pytest.mark.parametrize(
+    "body",
+    [
+        b'{"choices": [], "n": ' + b"9" * 5_000 + b"}",  # 4,300자리 넘는 정수 — ValueError
+        b"[" * 200_000,
+    ],
+)
+def test_an_unreadable_upstream_reply_is_a_502_through_the_server(body: bytes) -> None:
+    """★ 0.2.0 독립 검토 — 상류 응답의 긴 정수가 `ValueError` 로 새어 500 이 됐다."""
+    upstream = _StubUpstream(body)
+    try:
+        status, payload = _through_proxy(upstream.url)
+    finally:
+        upstream.close()
+    assert status == 502
+    assert b"not JSON" in payload
+
+
 def test_an_oversized_upstream_reply_is_refused_through_the_server(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
