@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import importlib.util
 import json
 import threading
 from collections.abc import Iterator
@@ -18,7 +19,12 @@ from garim.integrations.openai import guarded_async_client, guarded_client
 openai = pytest.importorskip("openai")
 PHONE = "010-1234-5678"
 AWS_KEY = "AKIA" + "2E0A8F3B244C9986"
-LIBRARIES = ["httpx", *(["httpx2"] if adapter._library() == "httpx2" else [])]
+# ★ 0.3.0 의 첫 CI — SDK 3.x 만 깐 환경에는 `httpx` 가 없다(3.x 는 httpx2 를 쓴다). 늘 `httpx` 로도
+#   돌려서 깨끗한 환경에서 두 테스트가 실패했다. 깔려 있는 것으로만 돌린다.
+LIBRARIES = [
+    *(["httpx"] if importlib.util.find_spec("httpx") is not None else []),
+    *(["httpx2"] if adapter._library() == "httpx2" else []),
+]
 
 
 class Upstream:

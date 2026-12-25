@@ -955,8 +955,17 @@ def test_unreadable_arguments_in_an_answer_are_left_alone(arguments: str) -> Non
         _response(["<PHONE_1> 로 보냅니다"], tool_calls=[_sms(arguments)]), trace
     )
     assert status == 200
-    assert body == {"action": "GUARDRAIL_INTERVENED", "texts": [f"{PHONE} 로 보냅니다"]}
-    assert headers["X-Garim-Degraded-Reasons"] == "vault_restore_miss", "토큰이 남았다고 알린다"
+    texts = [f"{PHONE} 로 보냅니다"]
+    if "tool_calls" in body:
+        # ★ 0.3.0 의 첫 CI — 파이썬 3.14 는 스택이 넉넉하면(리눅스) 이 깊이의 배열을 읽는다. 읽히는
+        #   JSON 이므로 문자열 안에서만 되돌린다. 긴 정수는 어느 판에서도 읽히지 않는다.
+        assert arguments.startswith("["), "읽을 수 없는 인자를 고쳤다"
+        restored = [_sms(arguments.replace("<PHONE_1>", PHONE))]
+        assert body == {"action": "GUARDRAIL_INTERVENED", "texts": texts, "tool_calls": restored}
+        assert "X-Garim-Degraded-Reasons" not in headers
+    else:
+        assert body == {"action": "GUARDRAIL_INTERVENED", "texts": texts}
+        assert headers["X-Garim-Degraded-Reasons"] == "vault_restore_miss", "토큰이 남았다고 알린다"
 
 
 def test_a_restore_crash_leaves_the_answer_alone(monkeypatch: pytest.MonkeyPatch) -> None:
