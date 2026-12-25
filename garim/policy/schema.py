@@ -133,7 +133,8 @@ class Thresholds(BaseModel):
             if len(missed) == len(highest):
                 raise ValueError(
                     f"{name} {value} would switch off every finding it applies to; the highest "
-                    f"confidence they can have is {max(highest.values())}"
+                    f"confidence they can have is {max(highest.values())}. Threshold deltas are "
+                    f"not counted here; write {name} at or below {max(highest.values())}"
                 )
             if missed and (name, value) not in _WARNED:
                 source = "built-in rules" if name == "l0" else "L1 model"

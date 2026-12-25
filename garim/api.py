@@ -449,9 +449,8 @@ class Inspector:
     ) -> CheckResult:
         """`check` 를 스레드에서 돌린다 — 검사하는 동안 이벤트 루프가 멈추지 않는다.
 
-        같은 `Inspector` 의 검사 둘을 동시에 돌리면 늦은 쪽은 기다리지 않고 L1 없이 돈다
-        (`l1_busy`). 동시에 받는 서버는 `Guard.acheck` 를 쓴다 — 모델이 바쁘면 시간 예산 안에서
-        차례를 기다린다.
+        같은 `Inspector` 의 검사 둘을 동시에 돌리면 늦은 쪽은 L1 없이 돈다(`l1_busy`). 동시에
+        받는 서버는 `Guard.acheck` 를 쓴다.
         """
         return await asyncio.to_thread(self.check, text_or_segments, mode=mode)
 

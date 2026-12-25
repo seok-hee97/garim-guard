@@ -93,66 +93,33 @@ class L1Budget:
     ★ 0.1.6 5차 재검토 — 창을 모두 조각 상한에서 빼자, `…` · `㈜` 하나로 창이 둘이 되는 평범한
       긴 글(6.2만 자부터)이 상한을 반만 써서 warn · degraded 가 되었고, 긴 system 글이 창을 다
       써서 짧은 user 글의 이름은 L1 을 거치지 않았다(3차본은 가렸다).
-
-    `wait_for_slot` — 백엔드의 빈 자리를 기다릴 것인가(`_acquire_inflight`). 한 조각이 예산을 다
-    기다려도 자리가 없었으면 끄고, 자리를 잡으면 다시 켠다. 조각마다 기다리면 멈춘 백엔드에 긴 글
-    하나가 조각 수 × 예산(기본 128초)을 쓴다.
     """
 
     windows: int
     exhausted: bool = False
-    wait_for_slot: bool = True
 
 
 class L1BusyError(RuntimeError):
-    """L1 을 시작하지 못했다 — 이 파이프라인의 앞선 추론이 아직 돌거나, 백엔드에 빈 자리가 없다."""
-
-
-class L1SlotError(L1BusyError):
-    """백엔드에서 도는 추론이 상한에 닿아 있고, 예산 안에 자리가 나지 않았다."""
+    """A previous timed-out inference still owns the bounded L1 worker."""
 
 
 # 백엔드마다 돌고 있는 추론 수(예산을 넘겨 버려진 것 포함). id(백엔드) 로 센다 — 도는 워커가
-# 백엔드를 붙잡고 있으므로 수가 0 이 될 때까지 id 가 바뀌지 않고, 기다리는 쪽도 제 백엔드를 붙잡고
-# 있다. 상한은 프록시의 동시 요청을 받을 만큼 두되, 끝나지 않는 백엔드가 스레드를 끝없이 쌓지
-# 못하게 한다.
+# 백엔드를 붙잡고 있으므로 수가 0 이 될 때까지 id 가 바뀌지 않는다. 상한은 프록시의 동시 요청을
+# 받을 만큼 두되, 끝나지 않는 백엔드가 스레드를 끝없이 쌓지 못하게 한다.
 _INFLIGHT: dict[int, int] = {}
-_INFLIGHT_FREED = threading.Condition()  # `_INFLIGHT` 의 잠금이자, 자리가 났다는 신호
+_INFLIGHT_LOCK = threading.Lock()
 MAX_INFLIGHT_PER_BACKEND = 8
-
-
-def _acquire_inflight(key: int, budget_seconds: float, *, wait: bool) -> float:
-    """백엔드의 빈 자리 하나를 잡고, 기다린 만큼을 뺀 예산을 돌려준다. 못 잡으면 `L1SlotError`.
-
-    ★ 0.3.0 — 상한이면 바로 포기해서, 50ms 걸리는 백엔드에 동시 요청 12개를 보내면 4개는 예산이
-      1초나 남았는데 `l1_busy` 로 L1 을 거치지 않았고, 이름이 든 원문이 allow 로 나갔다. 이제 이
-      호출이 가진 예산 안에서 자리를 기다린다. 기다리는 것은 호출한 스레드다 — 자리를 잡기 전에는
-      스레드를 만들지 않으므로 끝나지 않는 백엔드에도 추론은 상한까지만 쌓인다.
-    """
-    remaining = budget_seconds
-    deadline = perf_counter() + budget_seconds
-    with _INFLIGHT_FREED:
-        while _INFLIGHT.get(key, 0) >= MAX_INFLIGHT_PER_BACKEND:
-            if wait:
-                _INFLIGHT_FREED.wait(remaining)
-                remaining = deadline - perf_counter()
-            if not wait or remaining <= 0:
-                raise L1SlotError("too many L1 inferences in flight on this backend")
-        _INFLIGHT[key] = _INFLIGHT.get(key, 0) + 1
-    return remaining
 
 
 def _release_inflight(key: int | None) -> None:
     if key is None:
         return
-    with _INFLIGHT_FREED:
+    with _INFLIGHT_LOCK:
         remaining = _INFLIGHT.get(key, 1) - 1
         if remaining > 0:
             _INFLIGHT[key] = remaining
         else:
             _INFLIGHT.pop(key, None)
-        # 모두 깨운다 — 하나만 깨우면 다른 백엔드를 기다리던 요청이 신호를 받고 다시 잠든다.
-        _INFLIGHT_FREED.notify_all()
 
 
 def _call_with_deadline(
@@ -162,7 +129,6 @@ def _call_with_deadline(
     gate: threading.Lock,
     on_timeout: Callable[[int | None], None] | None = None,
     owner: object | None = None,
-    wait_for_slot: bool = True,
 ) -> _T:
     """`budget_seconds` 안에 결과를 못 받으면 포기한다 — §3.6.
 
@@ -188,21 +154,17 @@ def _call_with_deadline(
       백엔드만 공유한다. 그래서 gate 의 상한이 요청 하나 안에서만 걸렸고, 느린 플러그인
       백엔드에 동시 요청 12개를 보내면 버려진 추론 12개가 살아 있었다. 처음 고친 판은 시간
       초과 **뒤에** 세어서 한꺼번에 몰린 요청은 다 통과했다(재검토). 이제 `owner`(백엔드)마다
-      도는 추론을 **시작 전에** 세고, 상한이면 자리가 날 때까지 예산 안에서 기다린다
-      (`_acquire_inflight`). 끝내 없으면 시작하지 않는다(`l1_busy`).
-
-    gate 를 먼저 본다 — 앞선 추론이 아직 도는 파이프라인은 자리를 기다려도 시작할 수 없다. 기다린
-    시간은 예산에서 빠지므로 기다림과 추론을 더해 `budget_seconds` 를 넘지 않는다.
+      도는 추론을 **시작 전에** 세고 상한이면 시작하지 않는다(`l1_busy`).
     """
     key = None if owner is None else id(owner)
-    if not gate.acquire(blocking=False):
-        raise L1BusyError("previous L1 inference is still running")
     if key is not None:
-        try:
-            budget_seconds = _acquire_inflight(key, budget_seconds, wait=wait_for_slot)
-        except BaseException:
-            gate.release()
-            raise
+        with _INFLIGHT_LOCK:
+            if _INFLIGHT.get(key, 0) >= MAX_INFLIGHT_PER_BACKEND:
+                raise L1BusyError("too many L1 inferences in flight on this backend")
+            _INFLIGHT[key] = _INFLIGHT.get(key, 0) + 1
+    if not gate.acquire(blocking=False):
+        _release_inflight(key)
+        raise L1BusyError("previous L1 inference is still running")
     box: dict[str, object] = {}
 
     def runner() -> None:
@@ -631,19 +593,14 @@ class DetectionPipeline:
                     gate=self._l1_gate,
                     on_timeout=self._cancel_l1,
                     owner=self.l1_backend,
-                    wait_for_slot=l1_budget is None or l1_budget.wait_for_slot,
                 )
-                if l1_budget is not None:
-                    l1_budget.wait_for_slot = True
             except TimeoutError:
                 # ★ §3.6 — 예산 초과면 L0 결과를 채택하고 degraded 로 알린다.
                 degraded = True
                 degraded_reasons.append("l1_timeout")
-            except L1BusyError as exc:
+            except L1BusyError:
                 degraded = True
                 degraded_reasons.append("l1_busy")
-                if l1_budget is not None and isinstance(exc, L1SlotError):
-                    l1_budget.wait_for_slot = False
             except KeyboardInterrupt:
                 raise
             except BaseException as exc:

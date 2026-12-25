@@ -253,8 +253,9 @@ def test_a_threshold_nothing_can_reach_is_refused(tmp_path: Path) -> None:
     """★ L1 개체의 신뢰도는 점수 × 0.9 라 `l1_pii: 0.91` 은 이름 · 주소 탐지를 모두 껐다."""
     path = tmp_path / "policy.yaml"
     path.write_text("thresholds: {l1_pii: 0.91}\n", encoding="utf-8")
-    with pytest.raises(ValueError, match=r"l1_pii .*0\.91.* highest .*0\.9\b"):
+    with pytest.raises(ValueError, match=r"l1_pii .*0\.91.* highest .*0\.9\b") as caught:
         load_policy(path)
+    assert "deltas are not counted here; write l1_pii at or below 0.9" in str(caught.value)
     changed = PolicyConfig()
     changed.thresholds.l1_pii = 0.95
     with pytest.raises(ValueError, match="l1_pii"):
