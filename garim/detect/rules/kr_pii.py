@@ -13,15 +13,6 @@ from garim.detect.rules.checksum import (
 from garim.models import Finding
 
 _RRN = re.compile(r"(?<!\d)\d{6}[- ]?[1-8]\d{6}(?!\d)")
-# 13자리로 붙여 쓴 밀리초 시각(2023-11 ~ 2030-03). 앞 여섯 자리가 17 · 18년생의 생년월일로 읽히는
-# 날에는 체크섬이 열에 하나꼴로 맞는다.
-_EPOCH_MS = re.compile(r"1[78]\d{11}")
-# 바로 앞이 시각 필드의 이름인가 — `"ts":` · `created_at=` · `createdAt":` · `시각: `.
-# 낱말의 끝이 우연히 같은 것(`contacts:`)은 받지 않는다.
-_TIME_FIELD = re.compile(
-    r"(?:(?<![A-Za-z])ts|_ts|_at|[a-z](?:Ts|At)|(?i:time|timestamp|epoch|millis)|시각|타임스탬프)"
-    r"(?:_?(?i:unix))?(?:_?(?i:ms))?[ \t\"'\\:=>]{0,8}\Z"
-)
 # 여권 — 구형 `M12345678` · 차세대 `M123A4567`. 둘 다 회원번호 · 모델명 · 해시와 모양이 겹치므로
 # (6차 · 전수 검토: `d123e4567`, `S100E2000`, `회원번호 M00012345`) 대문자만,
 # `여권` 앵커가 있을 때만 받는다.
@@ -169,16 +160,6 @@ def detect_kr_pii(text: str, *, rrn_anchor: bool = True) -> list[Finding]:
             continue
         gender = re.sub(r"\D", "", value)[6]
         if gender in "1234":
-            # ★ 독립 검토(2026-12-25) — 로그의 `"ts":1801…` 이 2027-01-27 부터 달마다 며칠씩
-            #   주민등록번호로 막힌다. 시각 필드의 이름 바로 뒤에 붙여 쓴 이 구간의 수만 뺀다.
-            # ★ 재검토(같은 날) — 처음엔 앵커가 없으면 다 뺐다. 공백을 지운 보기에도 도는 규칙이라,
-            #   띄어 쓰거나 줄 · 파트로 나눈 2017 · 2018년생의 번호가 원문으로 나갔다.
-            if (
-                _EPOCH_MS.fullmatch(value)
-                and _TIME_FIELD.search(text[max(0, match.start() - 40) : match.start()])
-                and not _near_anchor(text, match.span(), _RRN_ANCHORS)
-            ):
-                continue
             if rrn_checksum_valid(value):
                 findings.append(_finding("L-KR-01", match, 1.0, "rrn_checksum"))
             elif rrn_anchor and _near_anchor(text, match.span(), _RRN_ANCHORS):

@@ -700,6 +700,9 @@ _STREAM_OPTIONS = frozenset({"include_usage", "include_obfuscation"})
 # 보면 무작위 ID 가 우연히 걸려 상류가 받지 않는 `<CARD_1>` 이 된다.
 # 외국인등록번호는 한글 앵커가 있어야 잡으므로 ASCII 뿐인 이 자리에서는 볼 수 없다.
 _NEVER_EXEMPT = frozenset({"L-KR-01", "L-SEC-01", "L-SEC-02", "L-SEC-03", "L-SEC-04"})
+# 밀리초 시각으로 만든 ID(`call_1801…`, 2023-11 ~ 2030-03) — 날짜와 체크섬이 우연히 맞으면
+# 주민등록번호로 읽히고, ID 는 대화에 남아 그 대화가 계속 막힌다.
+_EPOCH_MS = re.compile(r"1[78]\d{11}")
 _REAL_DEVELOPER_TOKEN = re.compile(r"glpat-|hf_[A-Za-z0-9]{30}")
 
 
@@ -717,6 +720,8 @@ def _exempt(shape: re.Pattern[str], value: str) -> bool:
         # ★ 재검토(같은 날) — `rotate_secret:<hex>` 같은 도구 호출 ID 와 `hf_Meta-Llama-3-…` 같은
         #   모델 이름이 막혔다. 이름 자리에서는 형식이 분명한 키만 본다.
         if item.rule == "secret_assignment":
+            continue
+        if item.code == "L-KR-01" and _EPOCH_MS.fullmatch(value[slice(*item.span)]):
             continue
         if item.rule == "developer_token" and _REAL_DEVELOPER_TOKEN.search(value) is None:
             continue

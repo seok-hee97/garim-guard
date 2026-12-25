@@ -15,7 +15,6 @@ from typing import Any
 import pytest
 
 from garim import Inspector
-from garim.detect.rules import detect_kr_pii
 from garim.detect.rules.checksum import rrn_checksum_valid
 from garim.mask.vault import Vault
 from garim.proxy import ProxyConfig, ProxyError, ProxyService, _loopback_url, to_sse
@@ -299,6 +298,7 @@ def test_a_value_the_policy_blocks_is_not_exempt_as_a_name_or_id(place: str, val
 def test_ordinary_names_and_ids_still_pass_untouched() -> None:
     ids = ["call_9XkQ2mZ", "toolu_01A09q90qw90lq917835lq9", "chatcmpl-tool-4111111111111111"]
     ids += ["hf_Meta-Llama-3-8B-Instruct", "rotate_secret:9f86d081884c7d659a2feaa0"]
+    ids.append("call_" + _rrn("180128312345"))  # 밀리초 시각으로 만든 ID
     for name in ids:
         messages = [
             {"role": "user", "content": f"번호 {PHONE}"},
@@ -311,23 +311,7 @@ def test_ordinary_names_and_ids_still_pass_untouched() -> None:
 
 # ── 밀리초 시각과 주민등록번호 ──────────────────────────────────────────
 
-
 CHILD = _rrn("180128312345")  # 2027-01-29 의 밀리초 값이면서 체크섬이 맞는다
-
-
-@pytest.mark.parametrize(
-    "text",
-    [
-        '{"event":"click","ts":@}',
-        '{"createdAt": "@"}',
-        '{\\"updated_at\\":\\"@\\"}',
-        "timestamp=@ level=info",
-        "GET /p?startTimeMs=@",
-        "발생 시각: @",
-    ],
-)
-def test_a_millisecond_timestamp_is_not_a_resident_number(text: str) -> None:
-    assert Inspector().check(text.replace("@", CHILD)).verdict == "allow"
 
 
 @pytest.mark.parametrize(
@@ -338,35 +322,22 @@ def test_a_millisecond_timestamp_is_not_a_resident_number(text: str) -> None:
         " ".join(CHILD),
         "\u200b".join((CHILD[:4], CHILD[4:])),
         f"주민번호(주문자) {CHILD}",
-        f"주민: {CHILD}",
         f'{{"child_rrn": "{CHILD}"}}',
-        f'{{"contacts": "{CHILD}"}}',
-        f"이름,주민등록번호,주소,보호자 성함,보호자 연락처,비고\n김가림,{CHILD},서울",
-        f'{{"주민번호": "x", "ts": {CHILD}}}',
+        f"이름\n접수시각\n{CHILD[:6]}\n{CHILD[6:]}\n홍길동",
+        f"접수시각: {CHILD[:6]}\u200b{CHILD[6:]}",
+        f"Kim\tfull-time\t{CHILD}",
+        f"학생 주민 / 등록시각: {CHILD}",
     ],
 )
 def test_a_resident_number_that_looks_like_a_timestamp_is_still_blocked(text: str) -> None:
+    """밀리초 시각의 오탐을 줄이려던 규칙이 두 번 이 번호들을 내보냈다. 그 규칙은 뺐다."""
     assert Inspector().check(text).verdict == "block"
 
 
 def test_a_resident_number_split_over_parts_or_in_arguments_is_still_blocked() -> None:
-    parts = [{"type": "text", "text": piece} for piece in (CHILD[:6], CHILD[6:])]
+    parts = [{"type": "text", "text": piece} for piece in ("접수시각", CHILD[:6], CHILD[6:])]
     assert _ask([{"role": "user", "content": parts}])[0] is None
     function = {"name": "f", "arguments": json.dumps({"child_rrn": CHILD})}
     call = {"id": "c1", "type": "function", "function": function}
     asked = [{"role": "user", "content": "q"}, {"role": "assistant", "tool_calls": [call]}]
     assert _ask(asked)[0] is None
-
-
-@pytest.mark.parametrize(
-    "text",
-    [
-        "주민번호 " + _rrn("180128312345"),
-        "아이 " + _rrn("180128312345")[:6] + "-" + _rrn("180128312345")[6:],
-        "고객 " + _rrn("900101123456"),
-        "고객 " + _rrn("190301312345"),
-    ],
-    ids=["anchored", "hyphen", "other-year", "after-the-window"],
-)
-def test_resident_numbers_around_the_timestamp_rule_are_still_found(text: str) -> None:
-    assert [item.code for item in detect_kr_pii(text)] == ["L-KR-01"]
