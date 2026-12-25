@@ -25,4 +25,5 @@ https://huggingface.co/datasets/deepset/prompt-injections)의 한국어 번역�
 학습된 가중치와 데이터는 이 저장소에 없다 — Hugging Face 의 `cycloevan/garim-guard`
 (model · dataset)에 있다. L1 가중치는 **CC-BY-SA-4.0** 으로 배포한다 — 학습에 쓴
 KLUE-NER(CC-BY-SA-4.0)의 ShareAlike 를 따른다. 학습 데이터 출처는 docs/MODEL_CARD_L1.md 에 적었다.
-L1 백본은 skt/A.X-Encoder-base(Apache-2.0), L2 판정기는 google/gemma-4-E2B-it 이다.
+L1 백본은 skt/A.X-Encoder-base(Apache-2.0), L2 판정기는
+google/gemma-4-E2B-it(Apache-2.0)이다.

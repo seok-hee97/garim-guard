@@ -53,7 +53,7 @@ HF `cycloevan/garim-guard`(model · dataset — L1 가중치 CC-BY-SA-4.0)에 �
 - 의존성을 [pyproject.toml](../pyproject.toml), [uv.lock](../uv.lock)에 고정했다. 런타임은 Python 3.11 ~ 3.14(CI 가
   판마다 돈다), 학습 재현은 3.11 이다(DESIGN §8.6.2).
 - [models.yaml](../train/models.yaml)은 L1 A.X 백본과 교사 3종을 exact revision으로 고정한다.
-- [sources.yaml](../train/sources.yaml)은 12개 학습·평가·값 사전 소스의 용도와 라이선스를 고정한다.
+- [sources.yaml](../train/sources.yaml)은 18개 학습·평가·값 사전 소스의 용도와 라이선스를 고정한다.
 - [download_assets.py](../train/download_assets.py)는 기본적으로 계획만 출력하며 `--execute`가
   있어야 다운로드한다. 다운로드 후 모든 파일의 SHA-256과 크기를
   `data/asset-manifest.json`에 기록한다.
@@ -128,7 +128,7 @@ HF `cycloevan/garim-guard`(model · dataset — L1 가중치 CC-BY-SA-4.0)에 �
 - 전체 pytest 테스트 스위트 통과 — 의존성 없는 환경과 `[train]` 환경 양쪽에서 실행
 - `ruff check garim tests tools train` 통과
 - `uv lock --check` 통과 — 93개 패키지 해석
-- `train/validate_sources.py` 통과 — 등록 소스 12개
+- `train/validate_sources.py` 통과 — 등록 소스 18개
 - `train/validate_models.py` 통과 — 고정 모델 6개, 클래스 범위 교사 3개
 - `train/preflight.py --stage implementation` 통과
 - 모든 `train/` CLI import 및 `--help` 검사 통과

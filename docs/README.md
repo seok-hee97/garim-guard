@@ -31,6 +31,7 @@
 | [RESULTS_L1.md](RESULTS_L1.md) | 첫 학습(R1) | 봉인 test · 외부 벤치 · 찾은 결함 넷 — **배포 모델** |
 | [PREREG_L1_R2.md](PREREG_L1_R2.md) | 2차 학습 전 | 무엇을 바꾸고 무엇으로 판정할지 학습 전에 고정한 사전 등록 · 벗어남 기록 |
 | [RESULTS_L1_R2.md](RESULTS_L1_R2.md) | 2차 학습(R2) | 사전 등록 판정 — 불채택, 측정 중 찾은 INT8 결함 |
+| [PREREG_COMPARE.md](PREREG_COMPARE.md) | 비교 측정 전(초안) | 다른 가드레일 · Presidio 와 견줄 셋 · 상대 · 지표 · 분석. 아직 고정하지 않았다 |
 
 ## 재현 · 운영
 
