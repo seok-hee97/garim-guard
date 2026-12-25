@@ -99,6 +99,11 @@ class PolicyEngine:
         policy = self.config.content_type_policy.get(content_type)
         if policy is not None and finding.code in policy.suppress:
             return False
+        if finding.custom:
+            # ★ 0.3.0 — 사용자 패턴의 신뢰도는 모두 0.9 다. `l0: 0.91` 이나 큰 가감 하나로
+            #   `mode: block` 패턴이 아무 알림 없이 꺼졌다. 사용자가 직접 적은 규칙이라 임계를 보지
+            #   않는다.
+            return True
         return finding.confidence >= self.threshold_for(finding, content_type, origin=origin)
 
     def apply_origin_policy(

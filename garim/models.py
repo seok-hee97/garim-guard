@@ -45,6 +45,9 @@ class Finding:
     stream: str = field(default="raw", repr=False, compare=False)
     # 겹침 병합에서 mask 모드 탐지를 흡수했다 — 채택된 코드가 warn 이어도 이 스팬은 가린다.
     mask_required: bool = field(default=False, repr=False, compare=False)
+    # 정책의 `custom_patterns` 가 낸 탐지 — 임계로 지우지 않는다(`PolicyEngine.accepts`). 규칙
+    # 이름은 사용자가 짓고 코드는 내장과 같을 수 있어서, 그 둘로는 가를 수 없다.
+    custom: bool = field(default=False, repr=False, compare=False)
 
     @property
     def is_attack(self) -> bool:
@@ -54,6 +57,7 @@ class Finding:
         data = asdict(self)
         data.pop("stream", None)
         data.pop("mask_required", None)
+        data.pop("custom", None)
         return data
 
 

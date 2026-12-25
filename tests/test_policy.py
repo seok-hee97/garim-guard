@@ -1,10 +1,20 @@
+import ast
+import json
+import warnings
 from pathlib import Path
+from typing import Any
 
 import pytest
+import yaml
 from pydantic import ValidationError
 
-from garim import Inspector
-from garim.policy import PolicyConfig
+from garim import Guard, Inspector
+from garim.detect import rules
+from garim.detect.l1 import PII_LABEL_TO_CODE, L1Entity, L1Output
+from garim.models import Segment
+from garim.policy import PolicyConfig, codes, load_policy, schema
+
+PHONE = "010-" + "1234-5678"
 
 
 def test_code_override_can_lower_rrn_anchor_to_mask() -> None:
@@ -73,3 +83,285 @@ def test_a_builtin_profile_name_cannot_be_shadowed_by_a_file(
     (tmp_path / "strict").write_text("version: 1\ncodes:\n  A-INJ-01: allow\n", encoding="utf-8")
     assert load_policy("strict").codes["A-INJ-01"] == "block"
     assert load_policy("./strict").codes["A-INJ-01"] == "allow"  # 파일은 경로로 준다
+
+
+# ── 같은 키를 두 번 적은 정책 ────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    ("text", "key", "line"),
+    [
+        ("codes:\n  L-CM-02: block\ncodes:\n  L-CM-03: block\n", "codes", 3),
+        ("version: 1\ncodes:\n  L-CM-02: block\n  'L-CM-02': allow\n", "L-CM-02", 4),
+        ("codes: {L-CM-02: block, L-CM-02: block}\n", "L-CM-02", 1),  # 값이 같아도 거부한다
+        (
+            "custom_patterns:\n- name: a\n  regex: 'PRJ-1'\n  mode: block\n  mode: mask\n",
+            "mode",
+            5,
+        ),
+        # `<<` 를 두 번 적으면 뒤엣것이 이겨 `<<: [*a, *b]`(앞이 이긴다)와 반대다 — 목록으로 쓴다.
+        (
+            "content_type_policy:\n  code: &a {key_exclude: true}\n  log: &b {key_exclude: false}\n"
+            "  prose:\n    <<: *a\n    <<: *b\n",
+            "<<",
+            6,
+        ),
+    ],
+)
+def test_a_policy_with_a_duplicate_key_is_refused(
+    tmp_path: Path, text: str, key: str, line: int
+) -> None:
+    """★ YAML 은 같은 키의 마지막 것만 남긴다 — `codes:` 를 두 번 적으면 앞의 block 이 조용히
+    사라져 전화번호가 막히는 대신 가려진 채 나갔다."""
+    path = tmp_path / "policy.yaml"
+    path.write_text(text, encoding="utf-8")
+    with pytest.raises(ValueError, match="cannot load policy") as caught:
+        load_policy(path)
+    assert f"duplicate key '{key}'" in str(caught.value)
+    assert f"line {line}," in str(caught.value)
+
+
+def test_merge_keys_still_override_in_a_policy(tmp_path: Path) -> None:
+    """`<<` 로 가져온 값을 다시 적는 것은 덮어쓰기지 같은 키를 두 번 적은 것이 아니다."""
+    text = """
+content_type_policy:
+  code: &code {secret_threshold_delta: -0.2, attack_threshold_delta: 0.2}
+  log: &log
+    <<: *code
+    attack_threshold_delta: 0.3
+  prose:
+    <<: [*log, *code]
+    secret_threshold_delta: 0.0
+"""
+    path = tmp_path / "policy.yaml"
+    path.write_text(text, encoding="utf-8")
+    policies = load_policy(path).content_type_policy
+    assert policies["log"].secret_threshold_delta == -0.2
+    assert policies["log"].attack_threshold_delta == 0.3
+    assert policies["prose"].secret_threshold_delta == 0.0
+    assert policies["prose"].attack_threshold_delta == 0.3
+    # 안쪽의 앵커를 바깥에서 먼저 펼쳐도(PyYAML 은 노드를 제자리에서 고친다) 중복으로 보지 않는다.
+    nested = "a: {b: &b {<<: &c {x: 1}, x: 2}}\nd: {<<: *b, y: 3}\ne: *c\n"
+    loaded = yaml.load(nested, Loader=schema._PolicyLoader)
+    assert loaded == yaml.safe_load(nested)
+
+
+def _shipped_policies() -> list[str]:
+    shipped = [str(path) for path in Path("config").glob("*.yaml")]
+    return sorted(schema.BUILTIN_PROFILES) + shipped
+
+
+def test_shipped_policies_load_without_a_warning(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(schema, "_WARNED", set(), raising=False)
+    profiles = {path.stem for path in Path("garim/policy/profiles").glob("*.yaml")}
+    assert profiles == schema.BUILTIN_PROFILES
+    assert len(_shipped_policies()) >= 2
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        PolicyConfig()
+        for name in _shipped_policies():
+            Guard(name)
+
+
+# ── 임계 ─────────────────────────────────────────────────────────────────────
+
+
+def _project(mode: str = "block", **fields: str) -> dict[str, str]:
+    return {"name": "project", "regex": r"PRJ-\d{4}", "mode": mode, **fields}
+
+
+def _policy(**fields: Any) -> PolicyConfig:
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        return PolicyConfig.model_validate(fields)
+
+
+class _Names:
+    """`홍길동` 을 확률 1.0 의 PERSON 으로 내는 백엔드."""
+
+    name = "names"
+
+    def infer(self, text: str, **_: object) -> L1Output:
+        start = text.find("홍길동")
+        found = [] if start < 0 else [L1Entity("PERSON", (start, start + 3), 1.0)]
+        return L1Output(entities=found)
+
+
+def test_a_threshold_never_drops_a_custom_pattern() -> None:
+    """★ 사용자 패턴의 신뢰도는 0.9 로 정해져 있어 `l0: 0.91` 이면 `mode: block` 패턴까지 조용히
+    꺼졌다. 같은 글의 내장 탐지는 여전히 임계를 따른다."""
+    config = _policy(thresholds={"l0": 0.91}, custom_patterns=[_project()])
+    result = Inspector(config).check(f"코드명 PRJ-1234 담당 {PHONE}")
+    assert result.verdict == "block"
+    assert [finding.code for finding in result.leaks] == ["L-CT-03"]
+    assert Inspector(config).check(f"담당 {PHONE}").verdict == "allow"
+    assert "custom" not in result.leaks[0].public_dict()
+
+
+@pytest.mark.parametrize(
+    ("code", "delta"),
+    [("A-CORP-01", "attack_threshold_delta"), ("L-SEC-90", "secret_threshold_delta")],
+)
+def test_a_content_type_delta_never_drops_a_custom_pattern(code: str, delta: str) -> None:
+    config = _policy(
+        custom_patterns=[_project(code=code)], content_type_policy={"prose": {delta: 0.6}}
+    )
+    assert Inspector(config).check("코드명 PRJ-1234 진행").verdict == "block"
+
+
+def test_an_origin_delta_never_drops_a_custom_pattern() -> None:
+    config = _policy(
+        custom_patterns=[_project(code="L-SEC-90")],
+        origin_policy={"trust_declared": True, "system_secret_threshold_delta": 0.6},
+    )
+    text = [Segment("코드명 PRJ-1234 진행", origin="system")]
+    assert Inspector(config).check(text).verdict == "block"
+
+
+def test_a_threshold_never_drops_a_custom_pattern_seen_without_spaces() -> None:
+    """공백을 지운 보기의 탐지는 신뢰도를 0.8 배로 깎는다(0.72) — 그 값도 임계에 걸리지 않는다."""
+    config = _policy(thresholds={"l0": 0.8}, custom_patterns=[_project()])
+    assert Inspector(config).check("코드명 P R J - 1 2 3 4 진행").verdict == "block"
+
+
+@pytest.mark.parametrize(
+    "regex", [r"5678번", r"번호 010-\d{4}-\d{4}번", r"1234"], ids=["overlap", "around", "inside"]
+)
+def test_a_custom_pattern_over_a_builtin_finding_masks_both_at_any_threshold(regex: str) -> None:
+    """같은 코드의 내장 탐지와 겹치면 하나로 합쳐진다. 합친 탐지는 사용자 패턴으로 남아 임계에
+    걸리지 않는다 — 0.2.0 은 임계가 0.9 를 넘으면 둘을 함께 지웠다. 임계 아래의 내장 탐지를 떼어
+    내고 사용자 패턴만 가리면 0.2.0 이 가리던 전화번호의 나머지가 원문으로 남는다."""
+    text = f"번호 {PHONE}번"
+    pattern = {"code": "L-CM-02", "name": "desk", "regex": regex, "mode": "mask"}
+    start = text.index("번호") if regex.startswith("번호") else text.index(regex)
+    custom = (start, len(text) if regex.endswith("번") else start + len(regex))
+    phone = (text.index(PHONE), text.index(PHONE) + len(PHONE))
+    both = [(min(custom[0], phone[0]), max(custom[1], phone[1]))]
+    for l0 in (0.5, 0.85, 0.91, 1.0):
+        config = _policy(thresholds={"l0": l0}, custom_patterns=[pattern])
+        result = Inspector(config).check(text)
+        assert [finding.span for finding in result.leaks] == both, l0
+        assert PHONE not in (result.masked_text or ""), l0
+    # 사용자 패턴과 겹치지 않은 내장 탐지는 임계를 따른다.
+    other = "010-" + "9876-5432"
+    high = _policy(thresholds={"l0": 0.91}, custom_patterns=[pattern])
+    assert Inspector(high).check(f"연락처 {other} 입니다").leaks == []
+    assert Inspector(_policy(custom_patterns=[pattern])).check(f"연락처 {other} 입니다").leaks
+
+
+def test_a_threshold_nothing_can_reach_is_refused(tmp_path: Path) -> None:
+    """★ L1 개체의 신뢰도는 점수 × 0.9 라 `l1_pii: 0.91` 은 이름 · 주소 탐지를 모두 껐다."""
+    path = tmp_path / "policy.yaml"
+    path.write_text("thresholds: {l1_pii: 0.91}\n", encoding="utf-8")
+    with pytest.raises(ValueError, match=r"l1_pii .*0\.91.* highest .*0\.9\b"):
+        load_policy(path)
+    changed = PolicyConfig()
+    changed.thresholds.l1_pii = 0.95
+    with pytest.raises(ValueError, match="l1_pii"):
+        Guard(changed)
+    # 경계는 닿는다 — 표가 아니라 파이프라인이 내는 값으로 확인한다.
+    edge = Inspector(_policy(thresholds={"l1_pii": 0.9}), l1_backend=_Names())
+    assert edge.check("담당 홍길동 님").masked_text == "담당 <PERSON_1> 님"
+    for name in ("l0", "l1_atk"):
+        assert getattr(_policy(thresholds={name: 1.0}).thresholds, name) == 1.0
+
+
+@pytest.mark.parametrize(
+    ("thresholds", "named", "kept"),
+    [
+        ({"l0": 0.61}, {"L-KR-02"}, {"L-SEC-05"}),
+        ({"l0": 0.82}, {"L-CM-02", "L-CM-03", "L-KR-08", "A-JB-01"}, {"L-DOC-01", "L-CM-01"}),
+        ({"l1_pii": 0.75}, {"L-KR-01", "L-KR-02"}, {"L-CT-01", "L-CM-02"}),
+    ],
+)
+def test_a_threshold_that_switches_codes_off_warns_once(
+    monkeypatch: pytest.MonkeyPatch, thresholds: dict, named: set[str], kept: set[str]
+) -> None:
+    """★ 범위 안의 값이라도 낮은 신뢰도의 코드를 통째로 끄는데 아무 말이 없었다."""
+    monkeypatch.setattr(schema, "_WARNED", set(), raising=False)
+    with pytest.warns(RuntimeWarning, match=next(iter(thresholds))) as caught:
+        config = PolicyConfig.model_validate({"thresholds": thresholds})
+    (message,) = [str(item.message) for item in caught]
+    assert all(code in message for code in named)
+    assert not any(code in message for code in kept)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")  # 같은 값은 다시 알리지 않는다 — 다시 검증해도, 요청마다도
+        PolicyConfig.model_validate({"thresholds": thresholds})
+        guard = Guard(config, l1_backend=_Names())
+        for _ in range(3):
+            request = {"messages": [{"role": "user", "content": "담당 홍길동 님"}]}
+            assert guard.check_request(request).verdict == "mask"
+
+
+def test_a_warned_threshold_really_switches_the_code_off() -> None:
+    """경고에 적힌 코드는 정말 잡히지 않고, 적히지 않은 코드는 잡힌다."""
+    result = Inspector(_policy(thresholds={"l0": 0.82})).check(
+        f"[대외비]\n번호 {PHONE}, 카드 4111 1111 1111 1111"
+    )
+    assert {finding.code for finding in result.leaks} == {"L-DOC-01", "L-CM-01"}
+
+
+def _emitted(source: str) -> list[tuple[set[str], set[float]]]:
+    """규칙 모듈의 `Finding(코드, 자리, 신뢰도, …)` 마다 낼 수 있는 코드와 신뢰도.
+
+    모르는 꼴로 쓴 규칙은 조용히 건너뛰지 않고 실패한다 — 여기에 읽는 법을 더한다.
+    """
+    tree = ast.parse(source)
+    written = {
+        "_injection_code(origin)": {"A-INJ-01", "A-INJ-02"},
+        "codes[kind]": {"A-INJ-01", "A-INJ-02", "A-LEAK-01", "A-JB-02"},
+    }
+
+    def numbers(node: ast.expr, scope: ast.AST) -> set[float]:
+        if isinstance(node, ast.Constant):
+            return {float(node.value)}
+        if isinstance(node, ast.IfExp):
+            return numbers(node.body, scope) | numbers(node.orelse, scope)
+        assert isinstance(node, ast.Name), ast.unparse(node)
+        values = [
+            item.value
+            for item in ast.walk(scope)
+            if isinstance(item, ast.Assign) and ast.unparse(item.targets[0]) == node.id
+        ]
+        assert values, ast.unparse(node)
+        return set().union(*(numbers(value, scope) for value in values))
+
+    found = []
+    for scope in tree.body:
+        if not isinstance(scope, ast.FunctionDef) or scope.name == "_finding":
+            continue  # `_finding` 은 받은 값을 넘기기만 한다 — 부르는 자리를 센다
+        for call in ast.walk(scope):
+            if isinstance(call, ast.Call) and ast.unparse(call.func) in {"Finding", "_finding"}:
+                code, _, confidence = call.args[:3]
+                names = (
+                    {code.value} if isinstance(code, ast.Constant) else written[ast.unparse(code)]
+                )
+                found.append((names, numbers(confidence, scope)))
+    assert found or "Finding(" not in source
+    return found
+
+
+def test_the_highest_confidence_table_matches_the_rules() -> None:
+    """임계의 거부 · 경고는 이 표로 정한다 — 규칙의 신뢰도를 바꾸면 표도 바꿔야 한다."""
+    highest: dict[str, float] = {}
+    for path in Path(rules.__file__).parent.glob("*.py"):
+        for names, confidences in _emitted(path.read_text(encoding="utf-8")):
+            for name in names:
+                highest[name] = max(highest.get(name, 0.0), *confidences)
+    assert highest == codes.L0_MAX_CONFIDENCE
+    assert set(codes.L1_PII_SCALE) == set(PII_LABEL_TO_CODE.values())
+
+
+def test_the_l1_scale_table_is_what_the_pipeline_uses() -> None:
+    class Everything:
+        name = "everything"
+
+        def infer(self, text: str, **_: object) -> L1Output:
+            spans = [(index * 2, index * 2 + 1) for index in range(len(PII_LABEL_TO_CODE))]
+            labels = zip(PII_LABEL_TO_CODE, spans, strict=True)
+            return L1Output(entities=[L1Entity(label, span, 1.0) for label, span in labels])
+
+    text = " ".join("가나다라마바사아자차카타파하")
+    result = Inspector(l1_backend=Everything()).check(text)
+    assert {item.code: item.confidence for item in result.leaks} == codes.L1_PII_SCALE
+    json.dumps(result.public_dict())

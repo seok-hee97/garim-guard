@@ -32,6 +32,9 @@ content_type_policy:
     suppress: [L-CM-04]
     attack_threshold_delta: 0.10
 
+# 탐지의 신뢰도가 이 값 이상이어야 받는다. 사용자 패턴(custom_patterns)에는 걸지 않는다.
+# 신뢰도가 낮은 코드부터 꺼진다 — l0 는 0.6, l1_pii 는 0.7 을 넘기면 꺼지는 코드를 경고하고, l1_pii 가 0.9 를
+# 넘으면 거부한다.
 thresholds:
   l1_pii: 0.5
   l1_atk: 0.5

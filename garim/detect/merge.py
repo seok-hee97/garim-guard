@@ -128,6 +128,10 @@ def deduplicate_streams(
     """Merge equal-code overlaps, preferring raw while retaining the maximum confidence.
 
     `text` 는 스팬이 가리키는 원문이다 — 공백 제거 스트림의 이메일을 버릴지 볼 때만 쓴다.
+
+    사용자 패턴과 겹친 같은 코드의 내장 탐지는 전처럼 하나로 합치고, 합친 탐지는 사용자 패턴으로
+    남긴다(`custom`). 임계(이 다음의 `PolicyEngine.accepts`)가 사용자 패턴을 내장 탐지와 함께
+    지우지 않게 한다. 따로 두면 임계 아래의 내장 탐지가 떨어져 나가 0.2.0 보다 좁게 가린다.
     """
     raw_by_code: dict[str, list[Finding]] = {}
     for finding in findings:
@@ -188,6 +192,7 @@ def deduplicate_streams(
             evasion=sorted(set(current.evasion + finding.evasion)),
             normalized_only=current.normalized_only and finding.normalized_only,
             decoded_from=current.decoded_from or finding.decoded_from,
+            custom=current.custom or finding.custom,
         )
     return merged
 

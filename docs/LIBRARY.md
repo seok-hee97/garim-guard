@@ -131,8 +131,9 @@ answer = talk.vault.restore(answer)             # 앞 차례의 토큰까지 되
 ```
 
 하나를 여러 사용자가 나눠 쓰면 `vault.restore` 가 다른 사용자의 값을 되돌릴 수 있고, 값도 끝없이 쌓인다.
-볼트 하나에 값이 10,000개 쌓이면 `RuntimeWarning` 을 한 번 낸다. 여러 스레드가 동시에 부르면 늦은 쪽은 L1 없이
-돌고 `degraded`(`l1_busy`)가 된다.
+볼트 하나에 값이 10,000개 쌓이면 `RuntimeWarning` 을 한 번 낸다. 여러 스레드가 동시에 부르면 늦은 쪽은 기다리지
+않고 L1 없이 돌아 `degraded`(`l1_busy`)가 된다. `Guard` 의 검사는 서로 막지 않는다 — 모델이 바쁘면 시간 예산
+(`limits.l1_timeout_ms`) 안에서 차례를 기다린다.
 
 ## 6. 비동기
 

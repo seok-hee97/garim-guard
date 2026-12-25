@@ -5,19 +5,30 @@
   `content_type_policy` 를 일부만 적으면 나머지 타입의 기본값이 사라졌다. 이제 확률 임계는 [0, 1],
   델타는 [-1, 1], 코드 키 · 억제 목록은 알려진 코드(내장 + 사용자 패턴)만 받고, 타입별 정책은 기본값
   위에 필드 단위로 얹는다.
+★ 0.3.0 — 그래도 조용히 꺼지는 길이 둘 남아 있었다. YAML 에 같은 키를 두 번 적으면 앞의 것이
+  사라졌고, 범위 안의 임계라도(`l1_pii: 0.91`) 어떤 탐지도 닿지 못했다. 둘 다 거부하고, 일부 코드만
+  닿지 못하는 임계는 경고한다.
 """
 
 from __future__ import annotations
 
 import re
+import warnings
 from importlib.resources import files
 from pathlib import Path
 from typing import Literal
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from yaml.composer import ComposerError
 
-from garim.policy.codes import BUILTIN_CODES, SEVERITY, builtin_mode
+from garim.policy.codes import (
+    BUILTIN_CODES,
+    L0_MAX_CONFIDENCE,
+    L1_PII_SCALE,
+    SEVERITY,
+    builtin_mode,
+)
 
 Mode = Literal["allow", "mask", "warn", "block"]
 
@@ -80,7 +91,13 @@ def _default_content_policies() -> dict[str, ContentPolicy]:
     }
 
 
+# 이미 경고한 (임계 이름, 값) — 프로세스에서 한 번만 알린다.
+_WARNED: set[tuple[str, float]] = set()
+
+
 class Thresholds(BaseModel):
+    """탐지의 신뢰도가 이 값 이상이어야 받는다. 사용자 패턴에는 걸지 않는다."""
+
     model_config = ConfigDict(extra="forbid")
     l1_pii: float = Field(0.5, ge=0.0, le=1.0)
     l1_atk: float = Field(0.5, ge=0.0, le=1.0)
@@ -100,6 +117,35 @@ class Thresholds(BaseModel):
         if not 0.0 <= low <= high <= 1.0:
             raise ValueError("l2_escalate must be [low, high] with 0 <= low <= high <= 1")
         return value
+
+    @model_validator(mode="after")
+    def check_reachable(self) -> Thresholds:
+        """아무 탐지도 닿지 못하는 임계는 거부하고, 일부 코드만 닿지 못하면 경고한다.
+
+        적힌 값만 본다 — `content_type_policy` · `origin_policy` 의 가감은 더하지 않는다.
+        `l1_atk` 는 모델의 확률을 그대로 견주므로 1.0 까지 닿는다.
+        """
+        for name, value, highest in (
+            ("l0", self.l0, L0_MAX_CONFIDENCE),
+            ("l1_pii", self.l1_pii, L1_PII_SCALE),
+        ):
+            missed = [f"{code} ({top})" for code, top in sorted(highest.items()) if top < value]
+            if len(missed) == len(highest):
+                raise ValueError(
+                    f"{name} {value} would switch off every finding it applies to; the highest "
+                    f"confidence they can have is {max(highest.values())}"
+                )
+            if missed and (name, value) not in _WARNED:
+                source = "built-in rules" if name == "l0" else "L1 model"
+                warnings.warn(
+                    f"garim policy: thresholds.{name} {value} is above the highest confidence the "
+                    f"{source} can give these codes, so it no longer reports them unless a "
+                    f"threshold delta lowers it: {', '.join(missed)}",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
+                _WARNED.add((name, value))
+        return self
 
 
 class Limits(BaseModel):
@@ -317,6 +363,35 @@ class PolicyConfig(BaseModel):
 BUILTIN_PROFILES = frozenset({"strict"})
 
 
+class _PolicyLoader(yaml.SafeLoader):
+    """매핑 하나에 같은 키를 두 번 적은 YAML 을 거부한다.
+
+    ★ `yaml.safe_load` 는 마지막 것만 남긴다. `codes:` 를 두 번 적은 정책이 오류 없이 실려, 앞에
+      적은 `L-CM-02: block` 이 사라지고 전화번호가 막히지 않았다.
+
+    파일에 적힌 키만 본다 — `<<` 로 가져온 값을 다시 적는 것은 덮어쓰기다. PyYAML 은 `<<` 를 펼치며
+    노드를 고치므로 펼치기 전(compose)에 본다. `<<` 자체를 두 번 적은 것은 거부한다 — 뒤엣것이
+    이겨서 목록(`<<: [*a, *b]`, 앞이 이긴다)과 반대다.
+    """
+
+    def compose_mapping_node(self, anchor: str | None) -> yaml.MappingNode:
+        node = super().compose_mapping_node(anchor)
+        seen: dict[tuple[str, str], int] = {}
+        for key, _ in node.value:
+            if not isinstance(key, yaml.ScalarNode):
+                continue  # 목록 · 매핑인 키는 정책에 없다 — 읽는 단계나 스키마가 거부한다
+            name = (key.tag, key.value)
+            if name in seen:
+                raise ComposerError(
+                    "while reading a policy mapping",
+                    node.start_mark,
+                    f"found duplicate key {key.value!r} (first written on line {seen[name]})",
+                    key.start_mark,
+                )
+            seen[name] = key.start_mark.line + 1
+        return node
+
+
 def load_policy(path: str | Path | None = None) -> PolicyConfig:
     """정책 파일을 읽는다. `"strict"` 처럼 내장 프로필 이름도 받는다.
 
@@ -333,7 +408,7 @@ def load_policy(path: str | Path | None = None) -> PolicyConfig:
             text = source.read_text(encoding="utf-8")
         else:
             text = policy_path.read_text(encoding="utf-8")
-        payload = yaml.safe_load(text)
+        payload = yaml.load(text, Loader=_PolicyLoader)
     except (OSError, yaml.YAMLError) as exc:
         raise ValueError(f"cannot load policy {policy_path}: {exc}") from exc
     if not isinstance(payload, dict):

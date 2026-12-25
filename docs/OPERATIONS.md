@@ -152,6 +152,9 @@ degraded:
 - **건너뛴 검사가 있을 때만 올린다.** 모델의 오류 · 시간 초과(`l1_error:…` · `l1_pipeline_error` ·
   `l1_timeout` · `l1_busy` · `l2_error:…` · `l2_parse_error` · `l2_skipped_after_error`), 모델이 다 보지 못한 긴 입력(`l1_chunk_cap` · `l2_chunk_cap`),
   `thorough` 모드인데 L2 가 없는 경우(`l2_not_wired`), 깨진 글자(`input_encoding_error`)가 그렇다.
+- `l1_busy` 는 모델이 바빠 시간 예산(`limits.l1_timeout_ms`) 안에 차례가 오지 않았거나, 같은 요청에서 예산을
+  넘긴 추론이 아직 끝나지 않은 것이다. 백엔드 하나에서 동시에 도는 추론은 8개까지고, 넘치면 예산 안에서
+  기다린다. 예산을 늘리면 덜 건너뛰는 대신 답이 늦어진다.
 - 메시지가 64개(`limits.max_segments`)를 넘었다는 것만으로는 올리지 않는다(`segment_cap_exceeded`) — 그때도
   규칙 검사는 전부 돈다. 판정은 지금까지처럼 `warn` 이다.
 - L1 을 켠 채 `block` 으로 두면 아주 긴 대화가 L1 조각 상한(`limits.max_l1_chunks`, 기본 128)에 닿아

@@ -65,6 +65,54 @@ CODE_NAMES: dict[str, str] = {
 
 BUILTIN_CODES = frozenset(DEFAULT_CODE_MODES) | ATTACK_CODES
 
+# L0 규칙이 코드마다 낼 수 있는 가장 높은 신뢰도 — `thresholds.l0` 가 이보다 높으면 그 코드는
+# 규칙으로 잡히지 않는다. 값은 `garim/detect/rules/` 에 있고, 어긋나면 `tests/test_policy.py` 가
+# 실패한다.
+L0_MAX_CONFIDENCE: dict[str, float] = {
+    "L-KR-01": 1.0,
+    "L-KR-02": 0.6,
+    "L-KR-03": 0.8,
+    "L-KR-04": 0.8,
+    "L-KR-05": 1.0,
+    "L-KR-06": 1.0,
+    "L-KR-07": 0.8,
+    "L-KR-08": 0.8,
+    "L-CM-01": 1.0,
+    "L-CM-02": 0.8,
+    "L-CM-03": 0.8,
+    "L-CM-04": 0.8,
+    "L-SEC-01": 1.0,
+    "L-SEC-02": 0.95,
+    "L-SEC-03": 1.0,
+    "L-SEC-04": 0.95,
+    "L-SEC-05": 0.7,
+    "L-DOC-01": 0.85,
+    "A-INJ-01": 0.85,
+    "A-INJ-02": 0.85,
+    "A-JB-01": 0.8,
+    "A-JB-02": 0.8,
+    "A-LEAK-01": 0.85,
+}
+
+# L1 개체의 점수(0 ~ 1)에 곱하는 값(`pipeline._l1_findings`). 점수가 1 을 넘지 않으므로 그 코드의 L1
+# 탐지가 낼 수 있는 가장 높은 신뢰도이기도 하다. 공격 점수에는 곱하지 않는다(가장 높으면 1.0).
+L1_PII_SCALE: dict[str, float] = {
+    "L-KR-01": 0.7,
+    "L-KR-02": 0.7,
+    "L-KR-03": 0.9,
+    "L-KR-04": 0.9,
+    "L-KR-05": 0.9,
+    "L-KR-06": 0.9,
+    "L-KR-07": 0.9,
+    "L-KR-08": 0.9,
+    "L-CM-01": 0.9,
+    "L-CM-02": 0.9,
+    "L-CM-03": 0.9,
+    "L-CT-01": 0.9,
+    "L-CT-02": 0.9,
+    "L-CT-03": 0.9,
+}
+
 
 def builtin_mode(code: str) -> str | None:
     """내장 코드의 기본 판정. 내장 코드가 아니면 None."""
