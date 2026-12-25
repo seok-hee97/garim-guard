@@ -338,7 +338,9 @@ class Metrics:
         return "\n".join(lines) + "\n"
 
 
-_OUTCOMES = frozenset({"forwarded", "blocked", "answered", "refused", "upstream_error", "error"})
+_OUTCOMES = frozenset(
+    {"forwarded", "blocked", "answered", "refused", "upstream_error", "error", "interrupted"}
+)
 _VERDICTS = frozenset({"allow", "mask", "warn", "block"})
 
 
@@ -365,6 +367,11 @@ class Recorder:
         self._policy = label(policy)
         self._observe = bool(observe)
         self._clock = clock
+        # 검사에 들어가 아직 적지 않은 요청 — 끌 때 기다리고, 못 기다린 것은 끊겼다고 적는다.
+        self._open: dict[int, tuple[str, dict[str, Any], float]] = {}
+        self._writing = 0
+        self._closing = False
+        self._quiet = threading.Condition()
         self.metrics.set(
             "garim_info",
             1,
@@ -376,6 +383,51 @@ class Recorder:
 
     def http(self, status: int) -> None:
         self.metrics.inc("garim_http_responses_total", status=str(int(status)))
+
+    def begin(self, endpoint: str, trace: dict[str, Any]) -> bool:
+        """요청 하나를 시작한다. 끄는 중이면 False — 새 요청을 받지 않는다."""
+        with self._quiet:
+            if self._closing:
+                return False
+            self._open[id(trace)] = (endpoint, trace, time.perf_counter())
+            return True
+
+    def finish(self, trace: dict[str, Any], status: int, elapsed: float) -> None:
+        """`begin` 한 요청을 적는다. `drain` 이 이미 적었으면 다시 적지 않는다."""
+        with self._quiet:
+            entry = self._open.pop(id(trace), None)
+            if entry is None:
+                return
+            self._writing += 1
+        try:
+            self.record(entry[0], trace, status, elapsed)
+        finally:
+            with self._quiet:
+                self._writing -= 1
+                self._quiet.notify_all()
+
+    def drain(self, seconds: float, hurry: Callable[[], bool] = lambda: False) -> int:
+        """새 요청을 받지 않고 하던 요청을 `seconds` 까지 기다린다. 남은 것은 `interrupted` 로
+        적고 그 수를 돌려준다. `hurry` 가 참이 되면 기다리기만 그만둔다 — 기록은 한다.
+
+        ★ 0.2.0 검토 — 상류의 답을 기다리는 동안 서버를 끄면, 상류는 요청을 받았는데 감사 기록에는
+          한 줄도 없었다.
+        """
+        deadline = time.monotonic() + seconds
+        with self._quiet:
+            self._closing = True
+            while (self._open or self._writing) and not hurry():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                self._quiet.wait(min(remaining, 0.1))
+            left, self._open = list(self._open.values()), {}
+        for endpoint, trace, started in left:
+            cut = {**trace, "outcome": "interrupted"}
+            self.record(endpoint, cut, 503, time.perf_counter() - started)
+        with self._quiet:
+            self._quiet.wait_for(lambda: not self._writing, 1.0)
+        return len(left)
 
     def record(self, endpoint: str, trace: dict[str, Any], status: int, elapsed: float) -> None:
         """기록 하나를 남긴다. 기록이 실패해도 요청 처리로 예외를 올리지 않는다."""

@@ -204,14 +204,26 @@ _STRUCTURED_KEY = re.compile(
 )
 
 
+# 모델이 개체로 잘못 읽을 수 있는 필드 이름 — `user_name` · `phone` · `address.home`.
+# 줄 머리의 `{"phone"` · `- phone` 처럼 앞에 붙은 기호는 뗀다.
+_FIELD_NAME = re.compile(r"[ \t{\[,?\"'-]*(?P<name>[A-Za-z_$][\w$.\-]*)[\"']?", re.ASCII)
+
+
 def _structured_key_spans(text: str) -> list[tuple[int, int]]:
+    """콜론 앞의 필드 이름 자리.
+
+    ★ 0.2.0 검토 — 콜론 앞이면 무엇이든 키로 보았다. `홍길동: 배송이 안 왔어요` 같은 대화 기록이
+      `structured` 로 분류되어, 말한 사람의 이름이 모두 그대로 나갔다(`{"홍길동": 95}` 도 같다).
+      영문 필드 이름만 뺀다.
+    """
     spans: list[tuple[int, int]] = []
     for match in _STRUCTURED_KEY.finditer(text):
         group = "json" if match.group("json") is not None else "yaml"
         start, end = match.span(group)
         while end > start and text[end - 1] in " \t":
             end -= 1
-        spans.append((start, end))
+        if field := _FIELD_NAME.fullmatch(text, start, end):
+            spans.append(field.span("name"))
     return spans
 
 

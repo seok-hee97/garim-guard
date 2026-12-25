@@ -1,6 +1,6 @@
 # 운영 — 기록 · 관찰 모드 · 게이트웨이 연동
 
-> 기준: 0.2.0. `garim proxy` 와 `garim guardrail` 이 같이 쓰는 운영 옵션과, LiteLLM 게이트웨이에
+> 기준: 0.3.0. `garim proxy` 와 `garim guardrail` 이 같이 쓰는 운영 옵션과, LiteLLM 게이트웨이에
 > 가드레일로 꽂는 방법을 적는다. 무엇을 지키고 무엇을 지키지 않는지는 [THREAT_MODEL.md](THREAT_MODEL.md)
 > 에 있다.
 
@@ -33,7 +33,7 @@ garim proxy --upstream https://api.openai.com/v1 --audit-dir ~/garim-audit --aud
 |---|---|
 | `request_id` | 이 요청의 ID. 응답의 `X-Garim-Request-Id` 헤더와 같다 |
 | `endpoint` | `chat.completions`(프록시) · `litellm.guardrail`(가드레일 서버) |
-| `outcome` | `forwarded`(상류로 보냄) · `blocked`(막음) · `answered`(가드레일이 답함) · `refused`(형식 오류 등으로 거절) · `upstream_error` · `error` |
+| `outcome` | `forwarded`(상류로 보냄) · `blocked`(막음) · `answered`(가드레일이 답함) · `refused`(형식 오류 등으로 거절) · `upstream_error` · `error` · `interrupted`(서버를 끌 때까지 끝나지 않음. 상류로 나갔을 수 있다. `status` 는 503 이지만 답은 보내지 못했다) |
 | `verdict` · `enforced` | 판정과, 그 판정을 실제로 적용했는지. 관찰 모드면 `enforced` 가 `false` 다 |
 | `degraded` · `degraded_reasons` | 검사가 다 되지 않았는지와 사유 이름 |
 | `findings` | 탐지를 (어디서 · 코드 · 계층 · 규칙)별 **건수**로 줄인 것. `source` 는 `message` · `field` · `document` |
@@ -64,6 +64,9 @@ garim proxy --upstream https://api.openai.com/v1 --audit-dir ~/garim-audit --aud
 - **쓰기 실패.** 디스크가 찼거나 권한이 바뀌어 쓰지 못해도 요청은 멈추지 않는다. 실패 수를
   `garim_audit_write_errors_total` 로 세고 표준 오류로 한 번 알린다. 시작할 때 디렉터리를 열지 못하면 뜨지
   않는다.
+- **끌 때.** Ctrl-C · SIGTERM · SIGHUP 을 받으면 새 요청을 받지 않고(503) 하던 요청을 8초까지 기다린 뒤
+  내려간다. 그때까지 끝나지 않은 요청은 `interrupted` 로 적는다. 한 번 더 누르면 기다리지 않는다. `SIGKILL`
+  로 끄면 하던 요청의 기록은 남지 않는다.
 - **기록되는 요청.** 본문을 읽고 검사에 들어간 요청이다. 그 전에 거절한 것(없는 경로 404 · 다른 출처 403 ·
   너무 큰 본문 413 · 틀린 키 401)은 `garim_http_responses_total` 로만 센다.
 

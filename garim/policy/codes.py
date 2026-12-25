@@ -33,6 +33,36 @@ DEFAULT_CODE_MODES: dict[str, str] = {
 ATTACK_CODES = frozenset({"A-INJ-01", "A-INJ-02", "A-JB-01", "A-JB-02", "A-LEAK-01"})
 ATTACK_DEFAULT_MODE = "warn"
 
+# 사람에게 보이는 이름 — 막은 까닭을 알릴 때 코드 옆에 쓴다(DESIGN §2).
+CODE_NAMES: dict[str, str] = {
+    "L-KR-01": "주민등록번호",
+    "L-KR-02": "외국인등록번호",
+    "L-KR-03": "여권번호",
+    "L-KR-04": "운전면허번호",
+    "L-KR-05": "사업자등록번호",
+    "L-KR-06": "법인등록번호",
+    "L-KR-07": "건강보험증번호",
+    "L-KR-08": "계좌번호",
+    "L-CM-01": "카드번호",
+    "L-CM-02": "전화번호",
+    "L-CM-03": "이메일",
+    "L-CM-04": "IP · MAC 주소",
+    "L-CT-01": "성명",
+    "L-CT-02": "주소",
+    "L-CT-03": "내부 식별자",
+    "L-SEC-01": "API 키 · 토큰",
+    "L-SEC-02": "국내 서비스 키",
+    "L-SEC-03": "개인키 · 인증 토큰",
+    "L-SEC-04": "DB 접속 정보",
+    "L-SEC-05": "키로 보이는 문자열",
+    "L-DOC-01": "기밀 표식",
+    "A-INJ-01": "프롬프트 인젝션",
+    "A-INJ-02": "프롬프트 인젝션(외부 자료)",
+    "A-JB-01": "탈옥 시도",
+    "A-JB-02": "탈옥 시도",
+    "A-LEAK-01": "시스템 프롬프트 유출 시도",
+}
+
 BUILTIN_CODES = frozenset(DEFAULT_CODE_MODES) | ATTACK_CODES
 
 

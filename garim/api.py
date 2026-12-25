@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import re
 from collections import defaultdict
 from collections.abc import Sequence
@@ -19,7 +20,7 @@ from garim.detect.pipeline import (
     attack_code_for,
 )
 from garim.mask.vault import Vault, masked_layout, source_span
-from garim.models import CheckResult, ContentType, Finding, Origin, Segment
+from garim.models import CheckResult, ContentType, Finding, Held, Origin, Segment
 from garim.normalize.chain import draws_in_terminal, normalize
 from garim.policy.engine import MASK_LABELS, SEVERITY, PolicyEngine
 from garim.policy.schema import PolicyConfig, load_policy
@@ -54,7 +55,11 @@ class _L1Job:
 
 
 class Inspector:
-    """Inspect prompts locally and return policy decisions without logging source values."""
+    """대화 하나를 검사한다 — 같은 값은 대화가 이어지는 동안 같은 토큰을 받는다.
+
+    볼트 하나를 계속 쓰므로 **대화(사용자)마다 하나씩** 만든다. 서버처럼 여러 사용자의 글을 한
+    객체로 검사하려면 `garim.Guard` 를 쓴다.
+    """
 
     def __init__(
         self,
@@ -99,7 +104,17 @@ class Inspector:
 
         if not inputs:
             return CheckResult(
-                "allow", [], [], None, [], None, _empty_delta(), [], False, _empty_latency()
+                "allow",
+                [],
+                [],
+                None,
+                [],
+                None,
+                _empty_delta(),
+                [],
+                False,
+                _empty_latency(),
+                held=Held([], single=False, tokens=frozenset()),
             )
         degraded_reasons: list[str] = []
         # ★ §3.6 은 "검사 실패는 통과시키되 degraded=true" 다.
@@ -376,6 +391,8 @@ class Inspector:
         masked_text: str | None = None
         masked_segments: list[str] | None = None
         result_vault: Vault | None = None
+        issued: set[str] = set()
+        outbound = [segment.text for segment in inputs]
         maskable = [
             finding
             for finding in leaks
@@ -388,7 +405,11 @@ class Inspector:
             rendered: list[str] = []
             for index, segment in enumerate(inputs):
                 masked = self._settled_mask(
-                    segment, by_segment.get(index, []), index, segment_types.get(index, "unknown")
+                    segment,
+                    by_segment.get(index, []),
+                    index,
+                    segment_types.get(index, "unknown"),
+                    issued,
                 )
                 if masked is None:
                     verdict = "block"
@@ -398,6 +419,7 @@ class Inspector:
                 rendered.append(masked)
             else:
                 result_vault = self.vault
+                outbound = rendered
                 if single_input:
                     masked_text = rendered[0]
                 else:
@@ -416,7 +438,21 @@ class Inspector:
             degraded=degraded,
             latency_ms={key: round(value, 3) for key, value in latency.items()},
             degraded_reasons=sorted(set(degraded_reasons)),
+            # 막힌 글은 쥐지 않는다.
+            held=None
+            if verdict == "block"
+            else Held(outbound, single=single_input, tokens=frozenset(issued)),
         )
+
+    async def acheck(
+        self, text_or_segments: str | Sequence[Segment], *, mode: str = "interactive"
+    ) -> CheckResult:
+        """`check` 를 스레드에서 돌린다 — 검사하는 동안 이벤트 루프가 멈추지 않는다.
+
+        같은 `Inspector` 의 검사 둘을 동시에 돌리면 늦은 쪽은 L1 없이 돈다(`l1_busy`). 동시에
+        받는 서버는 `Guard.acheck` 를 쓴다.
+        """
+        return await asyncio.to_thread(self.check, text_or_segments, mode=mode)
 
     def _settled_mask(
         self,
@@ -424,8 +460,11 @@ class Inspector:
         findings: list[Finding],
         segment_idx: int,
         content_type: ContentType,
+        issued: set[str],
     ) -> str | None:
         """가린 글. 가리고 나서 새 값이 드러나면 그 값까지 가리고, 끝나지 않으면 None 이다.
+
+        가린 글에 쓴 토큰은 `issued` 에 더한다.
 
         ★ 0.1.6 8차 재검토 — 토큰이 가린 글보다 짧으면, 터미널이 그린 화면에서 그 밑에 덮여 있던
           글자가 드러난다. CR 로 덮어 화면에 없던 전화번호가, 위의 전자우편을 가린 글을 그리면
@@ -433,6 +472,7 @@ class Inspector:
         """
         masked, layout = masked_layout(segment.text, findings, vault=self.vault, labels=MASK_LABELS)
         if not findings or not draws_in_terminal(segment.text):
+            issued.update(masked[start:end] for start, end, _, _ in layout)
             return masked
         for _ in range(_MASK_ROUNDS):
             try:
@@ -456,6 +496,7 @@ class Inspector:
                 if mode == "mask" or finding.mask_required:
                     revealed.append(finding)
             if not revealed:
+                issued.update(masked[start:end] for start, end, _, _ in layout)
                 return masked
             findings = findings + [
                 replace(finding, span=source_span(finding.span, layout)) for finding in revealed

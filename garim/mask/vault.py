@@ -6,6 +6,8 @@ import bisect
 import re
 import threading
 import unicodedata
+import warnings
+from collections.abc import Set as AbstractSet
 
 from garim.mask.josa import correct_particle
 from garim.models import Finding
@@ -22,11 +24,14 @@ _TOKEN = re.compile(
 _TOKEN_HEAD = re.compile(r"<\s*(?:[A-Z][A-Z0-9_]*\s*(?:_\s*\d{0,9}\s*)?)?", re.IGNORECASE)
 # 토큰 바로 뒤에서 끝난 조사(또는 `으로` 의 `으`) — 다음 글자를 봐야 교정이 정해진다.
 _TOKEN_TAIL = re.compile(
-    r"<\s*[A-Z][A-Z0-9_]*\s*_\s*\d{1,9}\s*>(이|가|을|를|은|는|과|와|으로|로|으)", re.IGNORECASE
+    r"<\s*[A-Z][A-Z0-9_]*\s*_\s*\d{1,9}\s*>(이|가|을|를|은|는|과|와|으?로부?|으)", re.IGNORECASE
 )
 
 # 입력의 토큰 모양 글자를 피해 번호를 매길 때 따라가는 상한 — 발급 번호가 9자리를 넘지 않게.
 _RESERVE_CEILING = 10**8
+# 볼트 하나에 값이 이만큼 쌓이면 한 번 알린다 — 대화 하나로는 닿기 어렵고, `Inspector` 하나를
+# 서버 전체가 나눠 쓸 때 닿는다(값이 끝없이 쌓이고, 남의 토큰이 복원될 수 있다).
+_CROWDED = 10_000
 
 # 조사 바로 뒤에 붙어 조사로 읽히게 하는 음절 — `과의` · `과도` · `로만` · `로는` · `로서` · `은요`.
 _PARTICLE_CONTINUATIONS = frozenset("의도만요는서써")
@@ -142,14 +147,26 @@ class Vault:
         token = f"<{label}_{sequence}>"
         self.entries[token] = value
         self._reverse[key] = token
+        if len(self.entries) == _CROWDED:
+            warnings.warn(
+                f"one garim vault now holds {_CROWDED:,} values; an Inspector keeps every value of "
+                "its conversation, so use one per conversation, or a garim.Guard for a server",
+                RuntimeWarning,
+                stacklevel=2,
+            )
         return token
 
     def restore(self, text: str) -> str:
         restored, _ = self.restore_with_status(text)
         return restored
 
-    def restore_with_status(self, text: str) -> tuple[str, bool]:
-        """Restore known tokens and report whether a vault-shaped token was missing."""
+    def restore_with_status(
+        self, text: str, *, only: AbstractSet[str] | None = None
+    ) -> tuple[str, bool]:
+        """Restore known tokens and report whether a vault-shaped token was missing.
+
+        `only` 를 주면 그 토큰만 되돌린다 — 다른 토큰은 볼트에 있어도 없는 것으로 본다.
+        """
 
         # 읽기만 한다 — `dict.get` · `in` 은 원자적이라 잠그지 않는다(쓰기는 `_lock` 안에서만).
         entries, literals = self.entries, self._literals
@@ -158,7 +175,7 @@ class Vault:
         def replace(match: re.Match[str]) -> str:
             nonlocal missing
             canonical = f"<{match.group(1).upper()}_{int(match.group(2))}>"
-            value = entries.get(canonical)
+            value = entries.get(canonical) if only is None or canonical in only else None
             if value is None:
                 missing = missing or canonical not in literals
                 return match.group(0)
@@ -172,6 +189,9 @@ class Vault:
             #   `김철수와장님` 이, `은행원` 이 `는행원` 이 됐다(5차 검토). 조사 뒤에 붙는 음절
             #   (`과의` · `로는` · `은요` …)일 때만 교정한다.
             word = syllable_follows and following not in _PARTICLE_CONTINUATIONS
+            # `홍길동으로부터` · `김철수로부터` — `부` 만으로는 `로부산` 과 구분되지 않는다.
+            if particle in {"으로", "로"} and text.startswith("부터", match.end()):
+                word = False
             if particle and not copula and not word:
                 particle = correct_particle(value, particle)
             return value + (particle or "")

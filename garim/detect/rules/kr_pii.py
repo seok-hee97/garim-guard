@@ -61,6 +61,9 @@ _ACCOUNT_SPACED = re.compile(r"(?<![\d-])\d{2,7}(?:(?: ?- ?| )\d{2,7}){1,4}(?![\
 _AMOUNT_UNIT = re.compile(r"(?:원|만|천|억|시|분|초|일|월|년|개|건|명)")
 # 날짜 · 시각을 붙여 쓴 숫자(`20261029153012`)는 계좌가 아니다.
 _DATE_RUN = re.compile(r"(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])")
+# 6-2-6(국민은행)이나 세 자리로 시작하는 묶음(`201-01-…`)은 날짜를 쓰는 꼴이 아니다 — ★ 0.2.0
+# 검토: `201012-04-123456` 이 날짜로 읽혀 빠졌다.
+_ACCOUNT_SPLIT = re.compile(r"\d{6}-\d{2}-\d{6}|\d{3}[ -][\d -]+")
 _ACCOUNT_ANCHORS = (
     "계좌",
     "입금",
@@ -213,7 +216,9 @@ def detect_kr_pii(text: str, *, rrn_anchor: bool = True) -> list[Finding]:
             number = re.sub(r"\D", "", value)
             if not 10 <= len(number) <= 16 or _PHONE_SHAPED.fullmatch(value):
                 continue
-            if _DATE_RUN.match(number) or _NOT_ACCOUNT_SHAPES.fullmatch(value):
+            if _NOT_ACCOUNT_SHAPES.fullmatch(value):
+                continue
+            if _DATE_RUN.match(number) and not _ACCOUNT_SPLIT.fullmatch(value):
                 continue
             card = _nearest(text, (start, end), _ACCOUNT_ANTI)
             account = _nearest(text, (start, end), _ACCOUNT_ANCHORS)

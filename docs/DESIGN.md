@@ -1077,7 +1077,7 @@ content_type_policy:              # §2.6.3
     attack_threshold_delta: +0.10 # 주석 속 지시문은 인젝션이 아니다
     identifier_allowlist: [user_name, phone_number, ssn, email, address, birth_date, card_no, account]
   structured:
-    key_exclude: true             # 키 이름은 검사 제외, 값만
+    key_exclude: true             # 영문 필드 이름은 L1 검사 제외 — 콜론 앞의 다른 글은 본다(0.3.0)
     secret_threshold_delta: -0.10
   log:
     suppress: [L-CM-04]           # IP·MAC 오탐 억제

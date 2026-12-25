@@ -29,7 +29,6 @@ from __future__ import annotations
 
 import base64
 import contextlib
-import copy
 import functools
 import hashlib
 import http.client
@@ -65,10 +64,12 @@ from garim.audit import AuditLog, Recorder, finding_counts
 from garim.detect.l1 import L1Backend
 from garim.detect.l2 import L2Backend
 from garim.detect.rules import detect_kr_pii, detect_secrets
+from garim.errors import GarimError
 from garim.mask.vault import Vault
-from garim.models import CheckResult, Origin, Segment
+from garim.models import CheckResult, Origin, Segment, Verdict
+from garim.policy.codes import CODE_NAMES
 from garim.policy.engine import SEVERITY
-from garim.policy.schema import BUILTIN_PROFILES, load_policy
+from garim.policy.schema import BUILTIN_PROFILES, PolicyConfig, load_policy
 from garim.tls import https_context
 
 # OpenAI 역할 → §3.2.1 origin. `tool` 과 `function` 은 모델이 아니라 외부가 채운
@@ -96,7 +97,7 @@ BODY_DEADLINE_SECONDS = 60.0
 HEADER_DEADLINE_SECONDS = 30.0
 
 
-class ProxyError(Exception):
+class ProxyError(GarimError):
     """Carries the HTTP status the client should see."""
 
     def __init__(self, status: int, message: str, detail: Any = None) -> None:
@@ -104,6 +105,10 @@ class ProxyError(Exception):
         self.status = status
         self.message = message
         self.detail = detail
+        self.headers: dict[str, str] = {}
+
+    def body(self) -> dict[str, Any]:
+        return {"error": {"message": self.message, "detail": self.detail}}
 
 
 @dataclass(frozen=True, slots=True)
@@ -215,7 +220,11 @@ def segments_from_messages(messages: list[dict[str, Any]]) -> list[Segment]:
         origin = ROLE_TO_ORIGIN.get(role)
         if origin is None:
             # 모르는 역할을 `user` 로 접으면 신뢰 등급을 임의로 올리는 셈이다.
-            raise ProxyError(400, f"messages[{index}] has an unsupported role: {role!r}")
+            # 역할 자리에 온 값은 싣지 않는다 — 이 문장은 앱의 예외와 로그로 간다.
+            raise ProxyError(
+                400,
+                f"messages[{index}] has an unsupported role; use one of {sorted(ROLE_TO_ORIGIN)}",
+            )
         segments.append(Segment(_text_of(message.get("content")), origin=origin))
     return segments
 
@@ -828,9 +837,30 @@ def _parse_arguments(index: int, arguments: Any) -> Any:
     return _Arguments(arguments, parsed)
 
 
+def _detached(node: Any) -> Any:
+    """자리마다 따로인 사본. JSON 의 모양(dict · list · 문자열 · 수)이 아닌 것은 거절한다.
+
+    ★ 0.3.0 2차 검토 — `deepcopy` 는 공유 관계까지 옮긴다. 앱이 같은 메시지 dict 를 두 번 넣으면
+      한쪽을 고친 것이 다른 쪽에도 보여, 멀쩡한 요청을 거절했다.
+    ★ 0.3.0 3차 검토 — 튜플과 SDK 객체는 검사가 들여다보지 않는데 그대로 `outbound` 에 실려, 안에 든
+      값이 `allow` 로 나갔다(`json.dumps` 와 SDK 는 둘 다 직렬화한다).
+    """
+    if isinstance(node, dict):
+        return {key: _detached(value) for key, value in node.items()}
+    if isinstance(node, list):
+        return [_detached(item) for item in node]
+    if node is None or isinstance(node, (str, int, float)):
+        return node
+    raise ProxyError(
+        400,
+        f"request holds a {type(node).__name__}, which garim cannot read; "
+        "use dict, list, str and numbers (SDK objects: model_dump())",
+    )
+
+
 def _working_copy(payload: dict[str, Any]) -> dict[str, Any]:
     """상류로 보낼 사본. 도구 인자는 검사하는 동안 파싱된 값으로 둔다."""
-    working = copy.deepcopy(payload)
+    working = _detached(payload)
     for index, message in enumerate(working["messages"]):
         calls = message.get("tool_calls")
         if calls is not None and not isinstance(calls, list):
@@ -1079,6 +1109,31 @@ def _leaf_message(group: list[_Leaf], offset: int) -> int | None:
     return None
 
 
+def _blocked_message(found: list[dict[str, Any]], reasons: list[str]) -> str:
+    """막은 까닭을 한 문장으로 — SDK 는 이 문장만 예외에 싣는다. 값은 싣지 않는다.
+
+    ★ 0.2.0 검토 — 어느 메시지의 무엇인지가 본문의 `findings` 에만 있어, 앱의 사용자는 무엇을 지워야
+      하는지 알 수 없었다. 막힌 값이 대화 이력에 남으면 그 뒤의 차례도 모두 막힌다.
+    """
+    places: dict[str, set[int]] = {}
+    for item in found:
+        numbers = places.setdefault(item["code"], set())
+        if isinstance(item["message"], int):
+            numbers.add(item["message"] + 1)
+    parts = ["가림이 이 요청을 차단했습니다. 상류로 전달하지 않았습니다."]
+    if places:
+        named = []
+        for code, numbers in sorted(places.items()):
+            shown = sorted(numbers)
+            where = ", ".join(map(str, shown[:5])) + (" …" if len(shown) > 5 else "")
+            name = f"{CODE_NAMES[code]} {code}" if code in CODE_NAMES else code
+            named.append(f"{name}({where}번째 메시지)" if shown else name)
+        parts.append("찾은 것: " + ", ".join(named) + ".")
+    if reasons:
+        parts.append("사유: " + ", ".join(reasons) + ".")
+    return " ".join(parts)
+
+
 def _blocked_body(
     results: list[tuple[CheckResult, Any]],
     verdict: str,
@@ -1089,28 +1144,25 @@ def _blocked_body(
 
     필드 묶음의 세그먼트 번호는 메시지 번호와 겹치므로 내보내지 않는다(null).
     """
+    reasons = sorted(
+        {reason for result, _ in results for reason in result.degraded_reasons} | set(extra_reasons)
+    )
+    findings = [
+        {"code": finding.code, "segment": segment, "message": message, "rule": finding.rule}
+        for result, locate in results
+        for finding in (*result.leaks, *result.attacks)
+        for segment, message in [locate(finding.segment_idx, finding.span[0])]
+    ]
     return {
         "error": {
             "type": "garim_blocked",
-            "message": "가림이 이 요청을 차단했습니다. 상류로 전달하지 않았습니다.",
+            "code": "garim_blocked",
+            "message": _blocked_message(findings, reasons),
             "verdict": verdict,
             "degraded": any(result.degraded for result, _ in results)
             or bool({"attachment_unreadable", "attachment_not_inspected"} & set(extra_reasons)),
-            "degraded_reasons": sorted(
-                {reason for result, _ in results for reason in result.degraded_reasons}
-                | set(extra_reasons)
-            ),
-            "findings": [
-                {
-                    "code": finding.code,
-                    "segment": segment,
-                    "message": message,
-                    "rule": finding.rule,
-                }
-                for result, locate in results
-                for finding in (*result.leaks, *result.attacks)
-                for segment, message in [locate(finding.segment_idx, finding.span[0])]
-            ],
+            "degraded_reasons": reasons,
+            "findings": findings,
             # 막은 까닭이 된 첨부 — 어느 메시지의 무엇인지(값은 싣지 않는다).
             "attachments": [
                 {"message": item.message, "kind": item.kind, "reason": item.reason or "unmaskable"}
@@ -1118,6 +1170,26 @@ def _blocked_body(
             ],
         }
     }
+
+
+class UpstreamRejected(ProxyError):
+    """상류가 4xx · 5xx 로 답했다. 오류 본문과 되풀이 안내 헤더를 그대로 넘긴다."""
+
+    def __init__(self, status: int, detail: Any, headers: Any) -> None:
+        super().__init__(status, "upstream rejected the request", detail)
+        self.headers = {
+            name: value
+            for name in ("Retry-After", "Retry-After-Ms", "X-Should-Retry")
+            if (value := (headers.get(name) if headers is not None else None)) is not None
+            and re.fullmatch(r"[A-Za-z0-9 ,:.+-]{1,64}", value)
+        }
+
+    def body(self) -> dict[str, Any]:
+        # ★ 0.2.0 검토 — 상류의 오류를 `detail` 로 감싸서 SDK 의 `e.code` 가 비었고, `Retry-After`
+        #   를 버려서 7초를 기다리라는 429 를 1초 만에 되풀이했다.
+        if isinstance(self.detail, dict) and isinstance(self.detail.get("error"), dict):
+            return self.detail
+        return super().body()
 
 
 def _read_bounded(response: Any, timeout: float) -> bytes:
@@ -1243,7 +1315,7 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 class _Inspected:
     """요청 하나를 검사한 결과 — 판정과, 막지 않았다면 상류로 보낼 가린 사본."""
 
-    verdict: str
+    verdict: Verdict
     degraded: bool
     reasons: list[str]
     checked: list[tuple[CheckResult, Any]]
@@ -1336,6 +1408,7 @@ class InspectionService:
         self,
         *,
         policy_path: str | None = None,
+        policy: PolicyConfig | None = None,
         mode: str = "interactive",
         l1_model_dir: str | None = None,
         l1_model_file: str = "garim_l1.int8.onnx",
@@ -1361,7 +1434,8 @@ class InspectionService:
         # ★ 0.1.6 재검토 — 요청마다 정책 YAML 을 다시 읽어서, 도는 중에 파일을 고치면 검증 없이 바로
         #   반영되고 잘못 고치면 모든 요청이 500 이 됐다. 시작할 때 한 번 읽고 검증한다(잘못된
         #   정책이면 뜨지 않는다). 바꾸려면 프록시를 다시 띄운다.
-        policy = load_policy(policy_path)
+        # 이미 읽은 정책(`policy`)은 사본을 쓴다 — 아래에서 고치는 값이 호출자의 것에 남지 않게.
+        policy = load_policy(policy_path) if policy is None else policy.model_copy(deep=True)
         # Unlike the library API, the proxy parsed the protocol-level role itself.
         # This is the one place where DESIGN §2.5b allows origin trust.
         policy.origin_policy.trust_declared = True
@@ -1405,15 +1479,20 @@ class InspectionService:
     def inspect(self, payload: dict[str, Any], *, vault: Vault | None = None) -> _Inspected:
         """`messages` 와 그 밖의 필드 · 첨부를 검사한다. 보내지도 복원하지도 않는다."""
         started = time.perf_counter()
-        messages = payload.get("messages")
-        segments = segments_from_messages(messages)
+        # ★ 독립 검토(0.3.0) — 검사할 글을 받은 dict 에서 뽑고 보낼 사본은 그 뒤에 떠서, 검사하는
+        #   동안 앱이 `messages` 에 더한 글이 검사 없이 `outbound` 에 실렸다. 사본에서 뽑는다.
+        segments_from_messages(payload.get("messages"))  # 모양부터 본다
+        try:
+            working = _working_copy(payload)
+        except RecursionError as exc:
+            raise ProxyError(400, "request is nested too deeply") from exc
+        segments = segments_from_messages(working["messages"])
         inspector = self._inspector_factory(vault)
         attachments: list[_Attachment] = []
         # 요청 하나에서 문서로부터 꺼낼 [글자 수, 문서 수] — 검사 상한을 넘기면 어차피 막는다
         # (재검토: 작은 첨부 여러 개가 수 GB 의 글을 메모리에 쌓을 수 있었다).
         budget = [inspector.policy.config.limits.max_input_chars + 1, MAX_DOCUMENTS_PER_REQUEST]
         try:
-            working = _working_copy(payload)
             groups = _field_groups(_field_leaves(working, attachments, budget))
         except RecursionError as exc:
             raise ProxyError(400, "request is nested too deeply") from exc
@@ -1640,7 +1719,7 @@ class ProxyService(InspectionService):
             # 앱에서 구분할 수 없다. 상류가 받은 것은 이미 마스킹된 요청이므로 그 응답에
             # 원문이 실릴 자리는 없다.
             try:
-                raw = exc.read(4096)
+                raw = exc.read(65536)
             except (OSError, http.client.HTTPException):
                 raw = b""  # 본문을 못 읽어도 상태 코드는 안다 — 500 으로 덮지 않는다
             try:
@@ -1648,7 +1727,7 @@ class ProxyService(InspectionService):
             except (ValueError, RecursionError):
                 # UnicodeDecodeError · JSONDecodeError · 깊게 겹친 오류 본문(`[[[[…`).
                 detail = raw.decode("utf-8", errors="replace")[:1000]
-            raise ProxyError(exc.code, "upstream rejected the request", detail) from exc
+            raise UpstreamRejected(exc.code, detail, exc.headers) from exc
         except (OSError, http.client.HTTPException) as exc:
             # 보내기 · TLS 악수의 시간 초과는 `URLError` 가 감싸고 온다.
             if deadline.expired or isinstance(getattr(exc, "reason", exc), TimeoutError):
@@ -1729,7 +1808,7 @@ class ProxyService(InspectionService):
             # SSE 로 다시 쪼갤 수 없다 — 연결을 끊는 대신 502 로 알린다(전수 검토).
             raise ProxyError(502, "upstream returned a body that is not a chat completion")
         if vault is not None:
-            upstream, restore_missing = _restore_choices(upstream, vault)
+            upstream, restore_missing = _restore_choices(upstream, vault, wants_json(outbound))
             if restore_missing:
                 response_headers["X-Garim-Verdict"] = "warn"
                 response_headers["X-Garim-Degraded"] = "true"
@@ -1779,8 +1858,18 @@ def _restore_node(node: Any, vault: Any) -> tuple[Any, bool]:
     return node, False
 
 
-def _restore_choices(response: Any, vault: Any) -> tuple[Any, bool]:
-    """응답 본문의 볼트 토큰을 원문으로 되돌린다 — §3.3 의 돌아오는 길."""
+def wants_json(request: dict[str, Any]) -> bool:
+    """답의 `content` 가 JSON 글이어야 하는 요청인가(구조화 출력)."""
+    wanted = request.get("response_format")
+    return isinstance(wanted, dict) and wanted.get("type") in ("json_object", "json_schema")
+
+
+def _restore_choices(response: Any, vault: Any, json_content: bool = False) -> tuple[Any, bool]:
+    """응답 본문의 볼트 토큰을 원문으로 되돌린다 — §3.3 의 돌아오는 길.
+
+    `json_content` 면 `content` 도 도구 인자처럼 값 단위로 되돌린다. ★ 독립 검토(0.3.0) — 글자로
+    끼워 넣어서, 줄바꿈이나 따옴표가 든 원문이 구조화 출력의 JSON 을 깨뜨렸다.
+    """
     if not isinstance(response, dict):
         return response, False
     choices = response.get("choices")
@@ -1798,7 +1887,11 @@ def _restore_choices(response: Any, vault: Any) -> tuple[Any, bool]:
         fields = {}
         for key, item in message.items():
             try:
-                value, lost = _restore_node({key: item}, vault)
+                if json_content and key == "content" and isinstance(item, str):
+                    text, lost = _restore_arguments(item, vault)
+                    value: Any = {key: text}
+                else:
+                    value, lost = _restore_node({key: item}, vault)
             except RecursionError:
                 # 아주 깊은 필드 — 그 필드만 그대로 돌려주고, 토큰이 남았을 수 있다고 알린다.
                 value, lost = {key: item}, True
@@ -1865,10 +1958,15 @@ def to_sse(response: dict[str, Any], *, include_usage: bool = False) -> str:
     return "".join(lines)
 
 
+_JSON = json.JSONDecoder()
+
+
 def _restore_arguments(arguments: str, vault: Any) -> tuple[str, bool]:
-    """JSON 인자는 문자열 리프만 복원하고 다시 직렬화한다.
+    """JSON 글이면 토큰이 든 문자열만 바꿔 쓰고 나머지 글자는 그대로 둔다.
 
     원문을 JSON 텍스트에 그대로 끼워 넣으면 따옴표·역슬래시가 든 값이 인자를 깨뜨린다.
+    ★ 0.3.0 2차 검토 — 전체를 읽어 다시 쓰니 숫자가 바뀌었다(`12345678901234567890.12`,
+      `1e400` → `Infinity`).
     """
 
     def untouched() -> tuple[str, bool]:
@@ -1878,35 +1976,26 @@ def _restore_arguments(arguments: str, vault: Any) -> tuple[str, bool]:
         return arguments, lost or value != arguments
 
     try:
-        parsed = json.loads(arguments)
+        json.loads(arguments)
     except json.JSONDecodeError:
         return vault.restore_with_status(arguments)
     except (ValueError, RecursionError):
         # ★ 독립 검토(0.2.0) — 4,300자리 넘는 정수 · 깊은 중첩이 예외로 새어 500 이 됐다.
         return untouched()
+    # 읽히는 JSON 이므로 문자열 밖의 `"` 는 언제나 문자열의 시작이다. 정규식으로 찾지 않는다 —
+    # 되돌아갈 자리를 쌓아 이스케이프 400만 자에 300MB 를 썼다(3차 검토).
+    pieces: list[str] = []
     missing = False
-    changed = False
-
-    def walk(node: Any) -> Any:
-        nonlocal missing, changed
-        if isinstance(node, str):
-            value, node_missing = vault.restore_with_status(node)
-            missing = missing or node_missing
-            changed = changed or value != node
-            return value
-        if isinstance(node, list):
-            return [walk(item) for item in node]
-        if isinstance(node, dict):
-            return {walk(key): walk(value) for key, value in node.items()}
-        return node
-
-    try:
-        restored = walk(parsed)
-    except RecursionError:
-        return untouched()
-    if not changed:
-        return arguments, missing
-    return json.dumps(restored, ensure_ascii=False), missing
+    done, start = 0, arguments.find('"')
+    while start != -1:
+        text, end = _JSON.raw_decode(arguments, start)
+        value, lost = vault.restore_with_status(text)
+        missing = missing or lost
+        if value != text:
+            pieces += (arguments[done:start], json.dumps(value, ensure_ascii=False))
+            done = end
+        start = arguments.find('"', end)
+    return "".join(pieces) + arguments[done:], missing
 
 
 _LONE_SURROGATE = re.compile("[\ud800-\udfff]")
@@ -2120,13 +2209,16 @@ class _Handler(BaseHTTPRequestHandler):
         identity = {"X-Garim-Request-Id": trace["request_id"]}
         started = time.perf_counter()
         status = 500
+        if not service.recorder.begin(service.endpoint, trace):
+            self.close_connection = True
+            self._reply(503, {"error": {"message": "garim is shutting down"}}, identity)
+            return
         try:
             try:
                 status, body, headers = service.dispatch(payload, self.headers, trace)
             except ProxyError as exc:
                 status = exc.status
-                error = {"error": {"message": exc.message, "detail": exc.detail}}
-                self._reply(status, error, identity)
+                self._reply(status, exc.body(), {**exc.headers, **identity})
                 return
             except Exception as exc:  # 검사 실패를 조용히 통과시키지 않는다(§3.6)
                 status = 500
@@ -2150,7 +2242,7 @@ class _Handler(BaseHTTPRequestHandler):
                 return
             self._reply(status, body, headers)
         finally:
-            service.recorder.record(service.endpoint, trace, status, time.perf_counter() - started)
+            service.recorder.finish(trace, status, time.perf_counter() - started)
 
 
 def serve(service: InspectionService, host: str, port: int, **handler: Any) -> Any:
@@ -2186,10 +2278,18 @@ class _Server(ThreadingHTTPServer):
     """연결마다 스레드 하나 — 동시에 `MAX_CONNECTIONS` 개까지. 넘치면 503 을 쓰고 닫는다."""
 
     daemon_threads = True
+    # ★ 0.2.0 검토 — 기본값 5 는 연결 상한(64)보다 훨씬 작다. 연결 60개가 한꺼번에 오면 상한
+    #   아래인데도 연결이 1초 넘게 늦어졌다(재현). 검토의 측정에서는 13~19개가 시간 초과로 끝났다.
+    request_queue_size = 128
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         self._slots = threading.BoundedSemaphore(MAX_CONNECTIONS)
         super().__init__(*args, **kwargs)
+
+    def handle_error(self, request: Any, client_address: Any) -> None:
+        # 앱이 답을 다 받기 전에 끊은 것은 오류가 아니다 — 그때마다 트레이스백이 로그에 쌓였다.
+        if not isinstance(sys.exception(), ConnectionError):
+            super().handle_error(request, client_address)
 
     def process_request(self, request: Any, client_address: Any) -> None:
         if not self._slots.acquire(blocking=False):

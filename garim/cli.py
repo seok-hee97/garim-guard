@@ -5,10 +5,16 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import signal
 import sys
+import threading
+import warnings
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
-from typing import NoReturn
+from queue import Empty, SimpleQueue
+from typing import Any, NoReturn
 
 from garim._version import __version__
 from garim.api import Inspector
@@ -119,7 +125,7 @@ def _build_parser() -> argparse.ArgumentParser:
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     check = subparsers.add_parser("check", help="문자열 또는 표준입력 검사")
-    check.add_argument("text", nargs="?", help="생략하면 표준입력 사용")
+    check.add_argument("text", nargs="?", help="생략하거나 `-` 면 표준입력 사용")
     check.add_argument("--json", action="store_true", dest="as_json")
 
     scan = subparsers.add_parser("scan", help="파일 또는 디렉터리 검사")
@@ -405,6 +411,7 @@ def _check_file(inspector: Inspector, source: str, mode: str) -> tuple[CheckResu
         attacks=attacks,
         masked_text=None,  # 겹치는 창의 마스킹본은 이어 붙일 수 없다 — 탐지 위치만 보고한다
         masked_segments=None,
+        held=None,
         degraded=any(result.degraded for result in results),
         degraded_reasons=sorted({r for result in results for r in result.degraded_reasons}),
     )
@@ -582,26 +589,88 @@ def _serve(
                     "put TLS in front or keep it on a private network"
                 )
             print(f"{name}: warning — {args.host} is not loopback; {reach}", file=sys.stderr)
-        try:
-            server.serve_forever()
-        except KeyboardInterrupt:
-            pass
-        finally:
-            server.server_close()
+        with _stop_signals() as stops:
+            failure = _serve_until(server, stops)
+            left = server.RequestHandlerClass.service.recorder.drain(
+                DRAIN_SECONDS, hurry=lambda: not stops.empty()
+            )
+        if left:
+            print(f"{name}: stopped with {left} requests unfinished", file=sys.stderr)
+        if failure is not None:
+            raise failure
         return 0
     finally:
         if audit is not None:
             audit.close()
 
 
+# 끌 때 하던 요청을 기다리는 시간 — `docker stop` 이 기다려 주는 10초보다 짧게.
+DRAIN_SECONDS = 8.0
+
+
+@contextmanager
+def _stop_signals() -> Iterator[SimpleQueue[None]]:
+    """Ctrl-C · SIGTERM · SIGHUP 을 큐에 적는다. 끄는 일은 처리기가 아니라 큐를 보는 쪽이 한다.
+
+    ★ 독립 검토(0.3.0) — 처리기가 `KeyboardInterrupt` 를 올리던 판은, 연결을 받는 코드 안에서 터진
+      예외를 `socketserver` 가 삼켜 서버가 꺼지지 않거나, 기록하는 도중에 터져 남은 이벤트를 잃었다.
+      `SimpleQueue.put` 은 신호 처리기에서 불러도 된다(`Event.set` 은 잠금이 겹칠 수 있다).
+    """
+    stops: SimpleQueue[None] = SimpleQueue()
+    if threading.current_thread() is not threading.main_thread():
+        yield stops  # 신호는 주 스레드에서만 받을 수 있다
+        return
+    before = {}
+    for name in ("SIGINT", "SIGTERM", "SIGHUP"):
+        number = getattr(signal, name, None)  # Windows 에는 SIGHUP 이 없다
+        # `nohup` 이 무시하게 한 것은 둔다.
+        if number is not None and signal.getsignal(number) is not signal.SIG_IGN:
+            before[number] = signal.signal(number, lambda *_: stops.put(None))
+    try:
+        yield stops
+    finally:
+        for number, handler in before.items():
+            signal.signal(number, handler or signal.SIG_DFL)  # None: 파이썬 밖에서 단 것
+
+
+def _serve_until(server: Any, stops: SimpleQueue[None]) -> BaseException | None:
+    """멈추라는 신호가 올 때까지 연결을 받는다. 서버가 스스로 멈췄으면 그 까닭을 돌려준다."""
+    ended: list[BaseException | None] = []
+
+    def run() -> None:
+        try:
+            server.serve_forever()
+        except BaseException as exc:
+            ended.append(None if isinstance(exc, KeyboardInterrupt) else exc)
+        else:
+            ended.append(None)
+
+    worker = threading.Thread(target=run, daemon=True, name="garim-accept")
+    worker.start()
+    # 짧게 끊어 기다린다 — Windows 에서는 끝없는 대기가 Ctrl-C 를 받지 못한다.
+    while not ended:
+        try:
+            stops.get(timeout=0.5)
+            break
+        except Empty:
+            pass
+    if not ended:
+        server.shutdown()
+    worker.join()
+    server.server_close()
+    return ended[0]
+
+
 def main(argv: list[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
+    # 스캔은 파일이 몇이든 `Inspector` 하나로 돈다 — 볼트가 붐빈다는 알림은 라이브러리의 것이다.
+    warnings.filterwarnings("ignore", message="one garim vault", category=RuntimeWarning)
     try:
         l1_backend = _l1_backend(args)
         l2_backend = _l2_backend(args)
         inspector = Inspector(args.policy, l1_backend=l1_backend, l2_backend=l2_backend)
         if args.command == "check":
-            text = args.text if args.text is not None else sys.stdin.read()
+            text = sys.stdin.read() if args.text in (None, "-") else args.text
             result = inspector.check(text, mode=args.mode)
             _print_result(result, as_json=args.as_json)
             return _exit_code(result)
@@ -697,6 +766,10 @@ def main(argv: list[str] | None = None) -> int:
             return _heavier(highest, 3)
         if not seen:
             print(f"garim: no files to inspect under {args.path}", file=sys.stderr)
+            if excluded:
+                # ★ 0.2.0 검토 — 형식 필터가 전부 뺀 디렉터리(`Dockerfile` · `.ipynb` 뿐인 곳)가 0
+                #   이었다. 파일은 있는데 하나도 검사하지 않았다.
+                return 4
         return highest
     except (OSError, RuntimeError, TypeError, ValueError) as exc:
         # RuntimeError: L1 extra(onnxruntime·transformers) 미설치. 모델을 달라고 했는데

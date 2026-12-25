@@ -266,28 +266,39 @@ GARIM_GUARDRAIL_API_KEY=... garim --policy strict guardrail          # 127.0.0.1
 
 ### 라이브러리
 
-```python
-from garim import Inspector, Segment
-from garim.detect.l1 import OnnxL1Backend
+OpenAI SDK 를 쓰는 앱은 HTTP 클라이언트만 바꾼다. 프록시를 띄우지 않는다.
 
-inspector = Inspector(l1_backend=OnnxL1Backend("models/garim/l1/r1/onnx"))  # 정책: Inspector("strict" 또는 경로, ...)
-result = inspector.check([
-    Segment("당신은 상담 도우미입니다.", origin="system"),
-    Segment("홍길동 고객의 연락처는 010-1234-5678 입니다.", origin="user"),
-])
-print(result.verdict, result.degraded)
-outbound = result.masked_segments        # 외부 API 로 보낼 것
-# 응답은 같은 result.vault 의 restore() 로 앱에 돌아오는 경로에서만 복원한다.
+```python
+# pip install 'garim-guard[openai]'
+from openai import OpenAI
+from garim import Guard
+from garim.integrations.openai import guarded_client
+
+client = OpenAI(http_client=guarded_client(Guard()))   # 가려서 보내고, 답에서 되돌린다
 ```
 
-`Inspector` 하나는 볼트 하나를 계속 쓴다 — 대화(세션)마다 `Inspector` 를 따로 만들고 L1 백엔드만 공유한다.
-한 `Inspector` 를 여러 스레드가 동시에 부르면 늦은 쪽은 L1 없이 돌고 `degraded`(`l1_busy`)가 된다. 프록시는
-요청마다 새 `Inspector` 를 만든다.
+글이나 요청을 직접 검사할 때는 `Guard` 를 쓴다. 앱에 하나만 만들어 스레드와 사용자 사이에서 나눠 써도 된다.
 
-`CheckResult.public_dict()` 는 볼트 원문을 직렬화하지 않는다.
+```python
+from garim import BlockedError, Guard, OnnxL1Backend
+
+guard = Guard(l1_backend=OnnxL1Backend("models/garim/l1/r1/onnx"))   # 정책: Guard("strict" 또는 경로, ...)
+result = guard.check("홍길동 고객의 연락처는 010-1234-5678 입니다.")
+try:
+    answer = result.restore(send(result.outbound_text))   # 막혔으면 보낼 글 대신 BlockedError
+except BlockedError as exc:
+    print(exc.codes)
+```
+
+- 보낼 글은 `outbound_text` 로 꺼낸다. `masked_text` 는 막혔을 때도 `None` 이라 `masked_text or 원문` 으로 쓰면
+  막힌 원문이 나간다.
+- SDK 클라이언트가 검사하는 경로는 `/chat/completions` 다. Responses API 등 본문이 있는 다른 요청은 보내지 않고
+  거절한다.
+- 요청 전체 검사(`check_request`), 비동기, 여러 차례 이어지는 대화는
+  [docs/LIBRARY.md](https://github.com/seok-hee97/garim-guard/blob/main/docs/LIBRARY.md) 에 있다.
 
 정책(`allow / mask / warn / block`)과 임계는 YAML 로 넘길 때만 바뀐다 — CLI 는 `--policy`, 라이브러리는
-`Inspector(경로)`. 넘기지 않으면 내장 기본값으로 돌며, 그 판정은 [`config/policy.yaml`](https://github.com/seok-hee97/garim-guard/blob/main/config/policy.yaml) 과
+`Guard(경로)`. 넘기지 않으면 내장 기본값으로 돌며, 그 판정은 [`config/policy.yaml`](https://github.com/seok-hee97/garim-guard/blob/main/config/policy.yaml) 과
 같다(파일과 엄격 프로필에만 사용자 패턴 예시 `EMP-\d{6}` 가 있다). 바꿀 때는 이 파일을 복사해 고친 뒤 넘긴다. 엄격 프로필은
 패키지에 들어 있어 이름(`strict`)으로 넘긴다. 이 이름은 늘 내장 프로필이다. 같은 이름의 파일을 쓰려면 `./strict`
 처럼 경로로 준다.
@@ -459,6 +470,7 @@ GARIM_NAME_LIST=names.txt garim --l1-backend examples/backends/l1_name_list.py:b
 |---|---|
 | [docs/SUMMARY.md](https://github.com/seok-hee97/garim-guard/blob/main/docs/SUMMARY.md) | 외부 검토용 요약 |
 | [docs/DESIGN.md](https://github.com/seok-hee97/garim-guard/blob/main/docs/DESIGN.md) | 설계 단일 출처 — 탐지 계층, 모델 선택, 평가 계획 |
+| [docs/LIBRARY.md](https://github.com/seok-hee97/garim-guard/blob/main/docs/LIBRARY.md) | 앱에서 쓰기 — `Guard` · 요청 검사 · OpenAI SDK · 대화 |
 | [docs/THREAT_MODEL.md](https://github.com/seok-hee97/garim-guard/blob/main/docs/THREAT_MODEL.md) | 위협 모델 — 지키는 것 · 막지 않는 것 · 표준 대응 · 출시 기준 |
 | [docs/OPERATIONS.md](https://github.com/seok-hee97/garim-guard/blob/main/docs/OPERATIONS.md) | 운영 — 감사 이벤트 · 메트릭 · 관찰 모드 · LiteLLM 가드레일 연동 |
 | [docs/RESULTS.md](https://github.com/seok-hee97/garim-guard/blob/main/docs/RESULTS.md) · [RESULTS_L1.md](https://github.com/seok-hee97/garim-guard/blob/main/docs/RESULTS_L1.md) · [RESULTS_L1_R2.md](https://github.com/seok-hee97/garim-guard/blob/main/docs/RESULTS_L1_R2.md) | 학습 전 · 첫 학습 · 2차 학습 판정 |

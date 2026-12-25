@@ -3,6 +3,66 @@
 PyPI [`garim-guard`](https://pypi.org/project/garim-guard/) 릴리스마다 바뀐 것을 적는다. 각 항목의
 이유와 재현 입력은 커밋 메시지와 `tests/` 의 ★ 주석에 있다.
 
+## 0.3.0 — 미배포
+
+파이썬 앱 안에서 쓰는 길을 넓혔다 — OpenAI SDK 에 끼우는 클라이언트, 사용자 사이에서 나눠 쓰는 `Guard`, 막힌
+글을 실수로 보낼 수 없는 접근자다. 대화 기록에서 말한 사람의 이름이 새던 결함도 고쳤다. 쓰는 법은
+[docs/LIBRARY.md](docs/LIBRARY.md) 에 있다.
+
+### 추가 — 라이브러리
+
+- `garim.integrations.openai` 의 `guarded_client` · `guarded_async_client` — `OpenAI(http_client=…)` 에 넣으면
+  프록시 없이 가려서 보내고 답에서 되돌린다. `/chat/completions` 만 검사하고, 본문이 있는 다른 요청(Responses
+  API · 임베딩 · 파일)은 보내지 않고 거절한다. 검사 없이 보낼 경로는 `unchecked_paths` 로 밝힌다. 웹소켓은
+  거치지 않는다.
+- `garim-guard[openai]` 설치 항목.
+- `Guard` — 정책과 모델만 쥐고 볼트는 검사마다 새로 만든다. 스레드와 사용자 사이에서 나눠 써도 된다.
+  `check` · `check_request`(요청 전체, 프록시와 같은 코드) · `conversation()`(대화 하나).
+- `CheckResult.outbound_text` · `outbound_segments` · `RequestCheck.outbound` — 보내도 되는 글. 막혔으면
+  `BlockedError` 를 올린다. `masked_text` 는 막혔을 때도 `None` 이라 `masked_text or 원문` 이 막힌 원문을 보냈다.
+- `CheckResult.restore` — 그 검사가 만든 토큰만 되돌린다.
+- `acheck` · `acheck_request` — 검사를 스레드에서 돌려 이벤트 루프를 멈추지 않는다.
+- `BlockedError` · `InvalidRequestError` · `GarimError` · `Guard` · `RequestCheck` · `PolicyConfig` · `load_policy` ·
+  `Vault` · `OnnxL1Backend` · `LocalChatL2Backend` 를 `garim` 에서 바로 import 한다.
+- 볼트 하나에 값이 10,000개 쌓이면 `RuntimeWarning` 을 한 번 낸다.
+
+### 바뀜
+
+- **상류의 오류 본문을 감싸지 않고 넘긴다.** `{"error": {…}}` 모양이면 그대로다. 전에는
+  `error.detail` 안에 있어서 SDK 의 `e.code` 가 비었다. `Retry-After` · `Retry-After-Ms` · `X-Should-Retry` 헤더도
+  넘긴다. 모양이 다른 오류는 전처럼 `error.detail` 에 싣는다.
+- 차단 응답의 `error.message` 에 무엇이 몇 번째 메시지에 있는지 적고 `error.code` 를 채운다. 값은 싣지 않는다.
+- 프록시와 가드레일 서버를 끄면(Ctrl-C · SIGTERM · SIGHUP) 새 요청을 받지 않고 하던 요청을 8초까지 기다린다.
+
+### 고침 — 탐지와 복원
+
+- **대화 기록에서 말한 사람의 이름이 가려지지 않았다(0.1.0 부터).** `홍길동: 배송이 안 왔어요` 같은 글은 구조화된 글로
+  분류되는데, 콜론 앞을 모두 필드 이름으로 보고 L1 의 탐지를 버렸다. `{"홍길동": 95}` 도 같다. 이제 영문 필드
+  이름(`user_name` 등)만 뺀다. 합성 대화 40개에서 놓친 이름이 80개 가운데 40개에서 0개가 됐고, 한글 필드 이름
+  201개에서 새로 생긴 오탐은 지명 하나(`서초동`)였다. `John: …` 처럼 영문 한 낱말인 이름은 필드 이름과 가를 수
+  없어 여전히 빠진다.
+- `password: Kim#…` 처럼 따옴표 없는 비밀번호에 `#` 이 들면 앞토막만 보고 놓쳤다(0.1.0 부터). `이름: 값` · `이름=값` 에서 숫자가
+  든 값만 새로 잡는다. 참조(`secret/data/mysql#password`, `$DB_PASSWORD#v2`), `None#todo`, `=` 를 띄어 쓴 줄은 전과
+  같다. 숫자 든 주석을 붙여 쓴 `token: new_token#v2` 는 비밀번호와 가를 수 없어 새로 막힌다.
+- 날짜로 읽히는 계좌(`201012-04-…`, `201-01-…`)를 놓쳤다(0.1.3 부터).
+- 복원할 때 `홍길동으로부터` 가 `홍길동로부터` 가 됐다.
+- 구조화 출력(`response_format`)의 답을 복원할 때 원문에 줄바꿈이나 따옴표가 있으면 JSON 이 깨졌다. JSON 문자열
+  안에서만 토큰을 바꾼다(프록시도 같다). 코드 울타리로 감싼 답과 글 파트의 배열은 전과 같다.
+- 도구 인자를 복원할 때 인자 전체를 다시 써서 긴 소수가 반올림되고 `1e400` 이 `Infinity` 가 됐다. 토큰이 든
+  문자열만 바꾼다.
+
+### 고침 — 정책과 서버
+
+- 공격 코드(`A-` 로 시작)에 `mask` 를 준 정책은 판정과 기록이 `mask` 인데 원문을 그대로 보냈다(0.1.0 부터). 공격 탐지는 가리지
+  않으므로 이런 정책을 거부한다(시작하지 않는다). `origin_policy.system_attack_verdict_cap: mask` 도 거부한다.
+- 서버를 끌 때 상류의 답을 기다리던 요청이 감사 기록에 남지 않았다. 기다린 뒤에도 끝나지 않은 요청은
+  `outcome: interrupted` 로 적는다.
+- 형식 필터가 파일을 모두 뺀 `garim scan` 이 0 으로 끝났다. 문서에 적은 대로 4 로 끝난다.
+- `… | garim check -` 가 표준입력이 아니라 글자 `-` 를 검사해 `allow` 를 냈다. 이제 표준입력을 읽는다.
+- 연결이 한꺼번에 몰리면 동시 연결 상한(64) 아래에서도 연결이 늦어지거나 실패했다.
+- 큰따옴표로 쓴 사용자 패턴의 `\b`(YAML 에서는 백스페이스 글자)가 아무것도 잡지 않는 규칙으로 실렸다. 거부한다.
+- 앱이 답을 다 받기 전에 연결을 끊으면 트레이스백이 로그에 남았다.
+
 ## 0.2.0 — 2026-12-25
 
 검사 엔진은 그대로 두고 그 둘레를 더했다 — 무엇을 판정했는지 남기는 기록, 막기 전에 영향부터 재는 관찰

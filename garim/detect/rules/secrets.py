@@ -272,7 +272,8 @@ _ASSIGNMENT = re.compile(
     r"(?m)(?:^|(?<=[\s{,;(?&]))(?:export[ \t]+)?[\"']?(?P<name>[A-Za-z][A-Za-z0-9_.-]{0,80})[\"']?"
     r"(?P<before>[ \t]*)(?P<op>[=:])[ \t]*"
 )
-_ASSIGNED_VALUE = re.compile(r"\"[^\"\n]{1,256}\"|'[^'\n]{1,256}'|[^\s#,;}\]&]{1,256}")
+# `#` 도 받아 두고, 값이 어디까지인지는 `_assigned_secret` 이 정한다.
+_ASSIGNED_VALUE = re.compile(r"\"[^\"\n]{1,256}\"|'[^'\n]{1,256}'|[^\s#,;}\]&][^\s,;}\]&]{0,255}")
 _PATH_LIKE = re.compile(r"[\w.~-]*(?:/[\w.~-]+)+/?")
 _KOREAN_PASSWORD = re.compile(
     r"(?:비밀번호|패스워드|비번)\s*(?:[:=]|(?:은|는)\s)\s*(?P<value>[^\s가-힣ㄱ-ㅎㅏ-ㅣ]{6,64})"
@@ -394,6 +395,42 @@ def _secret_name(name: str) -> bool:
     return last == "key" and len(words) >= 2 and words[-2] in _KEY_QUALIFIERS
 
 
+def _assigned_secret(raw: str, *, env_style: bool, upper_env: bool, cut: bool) -> int:
+    """대입한 값에서 비밀이 차지하는 길이. 비밀이 아니면 0 이다.
+
+    따옴표 없는 값의 `#` 은 비밀번호의 글자일 수도, 붙여 쓴 주석 · URL 조각 · 참조(`경로#이름`)일
+    수도 있다. `#` 앞만으로 비밀이면 언제나 잡고, `#` 까지 넣은 전체는 앞토막이 참조 꼴이 아니고
+    숫자가 있을 때만 비밀로 본다. `cut` 이면 `#` 에서 값이 끝나는 자리다 — 쿼리 문자열과, 코드처럼
+    `=` 를 띄어 쓴 줄(`token = new_token#noqa:S105`).
+    ★ 0.2.0 검토 — `#` 에서 늘 잘라 `password: Kim#…` 처럼 앞토막이 짧은 비밀번호를 놓쳤다.
+    ★ 0.3.0 2차 검토 — `#` 을 늘 값에 넣으니 `secret/data/mysql#password` · `None#todo` 가 막혔고,
+      닫히지 않은 따옴표(`password="…#운영용`)에서는 앞토막을 보지 않아 놓쳤다.
+    """
+    head, mark, tail = raw.partition("#")
+    closed = len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in "\"'"
+    if not mark or closed:
+        return len(raw) if _literal_secret(raw, env_style=env_style, upper_env=upper_env) else 0
+    word = head.lstrip("\"'")
+    reference = (
+        cut
+        or not word  # `password=""#v1.2`
+        or "/" in word
+        or tail.startswith("/")
+        or _PLACEHOLDER_VALUE.search(word)
+        or _DATE_OR_VERSION.match(word)
+        or _REFERENCE_START.match(word)
+        or _DOTTED_REFERENCE.fullmatch(word)
+        or _ENV_REFERENCE.fullmatch(word)
+    )
+    if (
+        not reference
+        and any(character.isdigit() for character in raw)
+        and _literal_secret(raw, env_style=env_style, upper_env=upper_env)
+    ):
+        return len(raw)
+    return len(head) if _literal_secret(head, env_style=env_style, upper_env=upper_env) else 0
+
+
 def _literal_secret(raw: str, *, env_style: bool, upper_env: bool = False) -> bool:
     """값이 식 · 참조 · 자리표시가 아닌 리터럴인가.
 
@@ -494,12 +531,16 @@ def detect_secrets(
         # `export NAME=` 은 매치가 `export` 에서 시작하므로 따로 볼 것이 없다.
         at_line_start = first_visible >= match.start()
         op = match.group("op")
-        env_style = (
-            op == ":" or text[match.start() - 1 : match.start()] in ("?", "&", ";") or at_line_start
-        )
+        before = text[match.start() - 1 : match.start()]
+        env_style = op == ":" or before in ("?", "&", ";") or at_line_start
         upper_env = at_line_start and op == "=" and name.isupper()
-        if _secret_name(name) and _literal_secret(raw, env_style=env_style, upper_env=upper_env):
-            findings.append(Finding("L-SEC-04", value_match.span(), 0.9, "L0", "secret_assignment"))
+        if not _secret_name(name):
+            continue
+        cut = before in ("?", "&") or (op == "=" and match.group("before") != "")
+        length = _assigned_secret(raw, env_style=env_style, upper_env=upper_env, cut=cut)
+        if length:
+            span = (value_match.start(), value_match.start() + length)
+            findings.append(Finding("L-SEC-04", span, 0.9, "L0", "secret_assignment"))
     for match in _KOREAN_PASSWORD.finditer(text):
         if _literal_secret(match.group("value"), env_style=True):
             findings.append(

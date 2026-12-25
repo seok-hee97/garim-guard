@@ -153,6 +153,10 @@ class CustomPattern(BaseModel):
             compiled = re.compile(value)
         except re.error as exc:
             raise ValueError(f"invalid regex: {exc}") from exc
+        # YAML 의 큰따옴표 안에서 `\b` 는 낱말 경계가 아니라 백스페이스 글자다 — 아무것도 잡지
+        # 않는 규칙이 조용히 실렸다(0.2.0 검토).
+        if "\x08" in value:
+            raise ValueError(r"regex holds a backspace character; quote it with '…' to write \b")
         # ★ 빈 문자열에 맞는 패턴(`(?:EMP-)?\d{0,6}`)은 길이 0 탐지를 만들어 모든 검사가
         #   마스킹 단계에서 예외로 멈췄다(전수 검토 2026-10-28).
         if compiled.search("") is not None:
@@ -271,6 +275,16 @@ class PolicyConfig(BaseModel):
         for name, policy in self.content_type_policy.items():
             check(f"content_type_policy.{name}.suppress", policy.suppress)
         check("origin_policy.system_suppress_codes", self.origin_policy.system_suppress_codes)
+        # ★ 0.2.0 검토 — `A-` 로 시작하는 코드는 공격 탐지로 다뤄 가리지 않는다. `mask` 를 주면
+        #   판정과 기록은 mask 인데 원문이 그대로 나갔다.
+        attacks = self.masked_attack_codes()
+        if attacks:
+            raise ValueError(
+                f"codes starting with 'A-' mark attacks, which are never masked: {attacks}"
+                "; use warn or block, or give the pattern a code with another prefix"
+            )
+        if self.origin_policy.system_attack_verdict_cap == "mask":
+            raise ValueError("origin_policy.system_attack_verdict_cap must be allow, warn or block")
         for pattern in self.custom_patterns:
             default = builtin_mode(pattern.code)
             if (
@@ -284,6 +298,19 @@ class PolicyConfig(BaseModel):
                     f"explicitly under `codes:`"
                 )
         return self
+
+    def masked_attack_codes(self) -> list[str]:
+        """`mask` 로 판정하게 되어 있는 공격 코드.
+
+        판정은 엔진과 같게 고른다 — 같은 코드의 패턴 가운데 가장 무거운 `mode`, 그보다 `codes:` 다.
+        """
+        modes: dict[str, str] = {}
+        for pattern in self.custom_patterns:
+            modes[pattern.code] = max(
+                pattern.mode, modes.get(pattern.code, "allow"), key=SEVERITY.__getitem__
+            )
+        modes |= self.codes
+        return sorted(c for c, mode in modes.items() if mode == "mask" and c.startswith("A-"))
 
 
 # 패키지에 들어 있는 내장 프로필 — pip 설치에는 저장소의 `config/` 가 없다.
