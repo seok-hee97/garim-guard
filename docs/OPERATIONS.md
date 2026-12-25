@@ -1,6 +1,6 @@
 # 운영 — 기록 · 관찰 모드 · 게이트웨이 연동
 
-> 기준: 0.2.0(미배포). `garim proxy` 와 `garim guardrail` 이 같이 쓰는 운영 옵션과, LiteLLM 게이트웨이에
+> 기준: 0.2.0. `garim proxy` 와 `garim guardrail` 이 같이 쓰는 운영 옵션과, LiteLLM 게이트웨이에
 > 가드레일로 꽂는 방법을 적는다. 무엇을 지키고 무엇을 지키지 않는지는 [THREAT_MODEL.md](THREAT_MODEL.md)
 > 에 있다.
 

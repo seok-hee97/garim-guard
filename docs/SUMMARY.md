@@ -1,6 +1,6 @@
 # 가림(Garim) — 프로젝트 요약
 
-> 2026-12-23 기준(0.1.6) · 외부 검토용 요약본 · 상세는 [DESIGN.md](DESIGN.md)(설계),
+> 2026-12-25 기준(0.2.0) · 외부 검토용 요약본 · 상세는 [DESIGN.md](DESIGN.md)(설계),
 > [RESULTS_L1.md](RESULTS_L1.md) · [RESULTS_L1_R2.md](RESULTS_L1_R2.md)(측정),
 > [IMPLEMENTATION_STATUS.md](IMPLEMENTATION_STATUS.md)(진행)
 
