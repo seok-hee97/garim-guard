@@ -7,6 +7,7 @@
 
 | 문서 | 내용 |
 |---|---|
+| [SUBMISSION.md](SUBMISSION.md) | 제출 안내 — 과제 브리프 요건 · 설계 목표와 실제 결과의 대조, 재지 못한 것 |
 | [SUMMARY.md](SUMMARY.md) | 외부 검토용 요약 — 무엇을 왜 만들었고 지금 어디까지 왔는가 |
 | [../README.md](../README.md) | 설치 · 사용법 · 성능 요약 |
 | [LIBRARY.md](LIBRARY.md) | 앱에서 쓰기 — `Guard` · 요청 검사 · OpenAI SDK · 대화 · 비동기 |
@@ -18,7 +19,8 @@
 
 | 문서 | 내용 |
 |---|---|
-| [DESIGN.md](DESIGN.md) | **설계 단일 출처.** L0 · L1 · L2 계층, 정규화, 모델 · 라이선스 선택, 학습 · 평가 계획, 검토 기록 |
+| [ARCHITECTURE.md](ARCHITECTURE.md) | **지금의 구조** — 프로그램 아키텍처 · 모델 · 학습 방법 · 데이터 · 평가 · 한계. 코드에서 옮겨 적었다 |
+| [DESIGN.md](DESIGN.md) | **설계 기록** — 결정한 때의 판단과 근거. L0 · L1 · L2 계층, 정규화, 모델 · 라이선스 선택, 학습 · 평가 계획, 검토 기록. 지금과 다른 곳은 머리에 적었다 |
 | [THREAT_MODEL.md](THREAT_MODEL.md) | 위협 모델 — 무엇을 누구로부터 지키고 무엇을 막지 않는가, 표준 대응표, 출시 기준 |
 | [LABELING_GUIDE.md](LABELING_GUIDE.md) | 사람 검수를 할 때의 공격 라벨 기준 |
 | [L2_EVALUATION.md](L2_EVALUATION.md) | L2 축별 평가 현황 — 파인튜닝 없이 얻은 것(2026-08) |

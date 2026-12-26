@@ -284,7 +284,8 @@ L1 시간 예산만 60초로 푼 벤치 정책으로 했고 degraded 문서는 0
 - **T4 · 합성 공격 test 의 절대값** — 자작이고, 기본 문장이 전부 학습에도 있으며(§5-③), NONE 분모는
   기본 문장 5개다. 방향(NONE→SYSTEM_LEAK, 인코딩 PII 오탐)만 쓴다.
 - **지연 99ms(128토큰)** — pod CPU(16코어 컨테이너)에서 원래 INT8 파일로 잰 값이다. §7.1.3 의 노트북
-  기준이 아니며, 노트북 측정은 아직 하지 않았다.
+  기준이 아니며, 판정에 쓸 노트북 값은 아직 없다. M1 에서 잰 참고값은 [OPERATIONS.md](OPERATIONS.md) 4절(배포
+  INT8)과 [IMPLEMENTATION_STATUS.md](IMPLEMENTATION_STATUS.md) "첫 INT8 지연 실측"(미니 학습 체크포인트)에 있다.
 - **KDPII 0.987** — 원천은 외부지만 train 과 같은 분포의 분할이다. 실 업무 텍스트 재현율이 아니다.
 - **VNNI 없는 x86 에서 잰 INT8 값** — 원래 INT8 은 AVX2 만 있는 CPU(Zen2 · Zen3 · Ice Lake 이전 Intel)에서
   int16 포화로 판정이 깨진다(RESULTS_L1_R2 §4-①). R1 pod 의 CPU 는 기록하지 않았지만, Mac(ARM)과 행 단위까지

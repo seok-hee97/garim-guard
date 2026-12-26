@@ -25,18 +25,23 @@ from garim import Guard, OnnxL1Backend
 guard = Guard(l1_backend=OnnxL1Backend("models/garim/l1/r1/onnx"))   # 정책: Guard("strict"), Guard("policy.yaml")
 ```
 
+**`l1_backend` 를 주지 않으면(`Guard()`) L0 만 돈다.** 전화번호 · 이메일 · 키처럼 형식이 있는 값은 가리거나 막지만
+성명 · 주소는 원문 그대로 나가고, `degraded` 로도 알리지 않는다. 모델 폴더를 받아 확인하는 명령은
+[README](../README.md) 빠른 시작 2 · 3단계에 있다. `[l1]` 을 설치하지 않았으면 `OnnxL1Backend` 가 `RuntimeError` 를,
+폴더에 모델이 없으면 `ValueError` 를 올린다 — 조용히 L0 로 내려가지 않는다.
+
 ## 2. OpenAI SDK
 
 ```bash
-pip install 'garim-guard[openai]'
+pip install 'garim-guard[openai,l1]'
 ```
 
 ```python
 from openai import AsyncOpenAI, BadRequestError, OpenAI
-from garim import Guard
+from garim import Guard, OnnxL1Backend
 from garim.integrations.openai import guarded_async_client, guarded_client
 
-guard = Guard()
+guard = Guard(l1_backend=OnnxL1Backend("models/garim/l1/r1/onnx"))   # 빼면 성명 · 주소는 가리지 않는다(1절)
 client = OpenAI(http_client=guarded_client(guard))
 async_client = AsyncOpenAI(http_client=guarded_async_client(guard))
 
@@ -138,7 +143,7 @@ answer = talk.vault.restore(answer)             # 앞 차례의 토큰까지 되
 볼트 하나에 값이 10,000개 쌓이면 `RuntimeWarning` 을 한 번 낸다. 여러 스레드가 동시에 부르면 늦은 쪽은 L1 없이
 돌고 `degraded`(`l1_busy`)가 된다 — 앞선 검사가 L1 을 돌리거나 자리를 기다리는 동안 온 쪽이다. `Guard` 의
 검사는 서로 막지 않는다. 다만 모델 하나에서 동시에 도는 추론이 8개면 그때 온 검사는 기다리지 않고 L1 을
-건너뛴다(`l1_busy`). 정책의 `limits.l1_wait_ms` 로 기다리게 할 수 있다(기본 0 —
+건너뛴다(`l1_busy`). 정책의 `limits.l1_wait_ms` 로 기다리게 할 수 있다(0.3.0 에는 없다. 기본 0 —
 [OPERATIONS](OPERATIONS.md) 의 "L1 이 건너뛰어질 때").
 
 ## 6. 비동기

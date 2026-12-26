@@ -145,6 +145,8 @@ uv run python bench/release_diff.py --base "$PREV" --out "$W/gates-l1" \
 - [ ] `CHANGELOG.md` 맨 위 절 — `## X.Y.Z — 미배포` 를 `## X.Y.Z — YYYY-MM-DD` 로. 대조 결과의 수를 적는다.
 - [ ] 머리말의 버전 · 날짜 — `docs/IMPLEMENTATION_STATUS.md` · `docs/INTEGRATION.md` · `docs/OPERATIONS.md` ·
   `docs/SUMMARY.md` · `docs/THREAT_MODEL.md`(`grep -n "기준" docs/*.md` 로 남은 것이 없는지 본다)
+- [ ] Hugging Face 의 모델을 다시 올렸으면 README · `docs/SUMMARY.md` · `docs/SUBMISSION.md` · `examples/quickstart/` 의
+  커밋 해시와 sha256 — `grep -rnE "[0-9a-f]{40}" README.md docs/SUMMARY.md docs/SUBMISSION.md examples` 로 찾는다
 - [ ] 로컬 메타데이터를 맞춘다
 
   ```bash
