@@ -85,8 +85,8 @@ uv run python bench/release_diff.py --base "$PREV" --head HEAD --out "$W/gates" 
 
 | 종료 코드 | 뜻 | 할 일 |
 |---|---|---|
-| 0 | 약해진 것이 없다 | 강해짐 · 그 밖도 하나하나 의도한 변경인지 확인하고 CHANGELOG "검증" 에 적는다 |
-| 1 | 돌지 못한 게이트가 있다 | 출력의 까닭을 고치고 그 게이트만 `--gates` 로 다시 돌린다 |
+| 0 | 본 범위에서 약해진 것을 찾지 못했다 | 강해짐 · 그 밖도 하나하나 의도한 변경인지 확인하고 CHANGELOG "검증" 에 적는다 |
+| 1 | 돌지 못한 게이트가 있다 | 출력의 까닭을 고치고 그 게이트만 `--gates` 로, **다른 `--out` 에** 다시 돌린다 |
 | 2 | 약해진 것이 있다 | 고치거나 변경을 뺀다 |
 
 - 약해짐에는 판정이 내려간 것, 있던 탐지나 가린 자리가 덜 덮이는 것, 심은 값이 새로 보이는 것, 막히던 것이
@@ -96,6 +96,34 @@ uv run python bench/release_diff.py --base "$PREV" --head HEAD --out "$W/gates" 
 - **건너뜀은 통과가 아니다.** `--gates` 에 적은 게이트는 입력이 없으면 1 로 끝난다.
 - 달라진 항목은 `$W/gates/<게이트>.diff.json` 에 다 있다. 평가 셋의 열쇠 `셋:번호` 는 그 JSONL 의 줄(0부터),
   파일의 열쇠 `번호:해시` 는 목록의 줄(0부터, 목록이 여럿이면 이어 센다)이다. 원문은 어디에도 없다.
+
+- **커밋한 뒤 `--head HEAD` 로 돌린다.** 돌린 커밋은 `summary.json` 의 `head.commit` 에 남는다. 그 뒤에 `garim/`
+  을 주석 한 줄이라도 고쳤으면 다시 돌린다 — `git diff --quiet <돌린 커밋> HEAD -- garim` 이 0 으로 끝나야 그
+  결과가 릴리스할 코드의 것이다. 도구는 맞춰 보지 않는다.
+
+### 이 대조가 보지 못하는 것
+
+종료 코드 0 은 "약해진 것이 없다" 가 아니라 "코퍼스가 건드린 규칙과 덤프가 적은 필드에서 찾지 못했다" 다.
+2026-12-26 의 독립 검토가 일부러 약하게 만든 코드 서른 가지 남짓을 돌려, 아래 경우에 0 으로 끝나는 것을 확인했다.
+이런 변경이 든 판은 `tests/` 와 독립 검토가 근거다 — CHANGELOG "검증" 에도 그렇게 적는다.
+
+- **코퍼스에 없는 규칙.** 평가 셋 28,015행에 `L-SEC-02` · `L-SEC-03` · `L-SEC-05` · `L-DOC-01` · `A-INJ-02` 의
+  탐지가 한 건도 없다. PEM 개인키 · JWT · NPKI · 서비스 키 규칙을 모두 지워도 다섯 대조가 "같음" 이었다. 보이지
+  않는 문자로 숨긴 값을 놓치게 만들어도 같았다(코퍼스의 우회는 띄어쓰기뿐이다).
+- **"그 밖" 으로 세는 약해짐.** 새로 붙은 `degraded` 사유와 되돌리지 않은 토큰(`degraded_changed`), 가린 요청 뒤에
+  원문으로 한 번 더 간 상류 호출(`masked_form` — 첫 호출만 본다), 막힌 요청에서 탐지 하나가 빠진 것
+  (`response_body`), 코드가 바뀐 탐지(`code_changed`), 낮아진 신뢰도(`finding_detail`). 직전 릴리스가 오류를
+  내던 입력을 가리지 않고 내보내게 된 것은 "강해짐"(`error_fixed`)으로 센다. 그래서 0 이어도 "그 밖" 과
+  "강해짐" 을 `<게이트>.diff.json` 에서 하나하나 읽는다.
+- **적지 않는 것.** 깨끗한 파일을 실제로 읽었는지(기본 정책에서는 건너뛴 첨부와 깨끗한 첨부의 기록이 같다 —
+  DOCX · PDF 읽기를 꺼도 값이 없는 파일은 "같음" 이다), 되돌린 값이 맞는지, 프록시가 낸 탐지 목록.
+- **부르지 않는 길.** `Guard.check` · OpenAI SDK 클라이언트 · 가드레일 서버 · CLI · HTTP/SSE 층 · 프록시를 거친
+  L1. `Guard.check` 가 늘 `allow` 를 내게 바꿔도 "같음" 이었다. `l1` 게이트는 정책의 `l1_timeout_ms` 기본값도 보지
+  않는다.
+- **도구의 다른 한계.** 같은 `--out` 에 게이트 하나만 다시 돌리면 다른 게이트의 결과와 `summary.json` 이
+  지워진다. `--worktree` 는 추적하지 않는 파일을 뺀다(`garim/` 밖은 알리지도 않는다). `tools/release_check.py`
+  는 게이트 결과를 보지 않고, 앞날의 날짜가 적힌 CHANGELOG 와 `status.showUntrackedFiles=no` 인 저장소의
+  추적하지 않는 파일을 통과시킨다.
 
 L1 의 입력 · 후처리 · 병합을 건드린 판이면 실제 모델로도 돌린다. 리비전마다 12 ~ 22분(M1)이다.
 
@@ -115,7 +143,8 @@ uv run python bench/release_diff.py --base "$PREV" --out "$W/gates-l1" \
 - [ ] `pyproject.toml` 의 `version` — 버전을 적는 유일한 곳이다. `garim.__version__` 은 설치 메타데이터를 읽는다.
 - [ ] `uv lock` — `git diff uv.lock` 에 `garim-guard` 의 버전 한 줄만 바뀌어야 한다.
 - [ ] `CHANGELOG.md` 맨 위 절 — `## X.Y.Z — 미배포` 를 `## X.Y.Z — YYYY-MM-DD` 로. 대조 결과의 수를 적는다.
-- [ ] 머리말의 버전 · 날짜 — `docs/IMPLEMENTATION_STATUS.md` · `docs/INTEGRATION.md` · `docs/SUMMARY.md`
+- [ ] 머리말의 버전 · 날짜 — `docs/IMPLEMENTATION_STATUS.md` · `docs/INTEGRATION.md` · `docs/OPERATIONS.md` ·
+  `docs/SUMMARY.md` · `docs/THREAT_MODEL.md`(`grep -n "기준" docs/*.md` 로 남은 것이 없는지 본다)
 - [ ] 로컬 메타데이터를 맞춘다
 
   ```bash

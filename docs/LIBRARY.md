@@ -102,6 +102,10 @@ else:
 제한에 잘린 답, 글 파트의 배열은 글로 보고 되돌리므로 원문에 줄바꿈이나 따옴표가 있으면 JSON 이 깨질 수 있다.
 `restore_text` 도 글자를 그대로 바꾼다.
 
+`check_request` 는 128겹보다 깊게 겹친 요청을 `InvalidRequestError` 로 거절한다. `check.restore` 는 답의 도구 호출
+인자 · 구조화 출력이나 다른 필드가 그보다 깊으면 그 자리의 토큰을 되돌리지 않고 둔다. 되돌리지 못한 토큰이
+있었는지는 `answer, missed = check.restore_with_status(answer)` 의 둘째 값으로 안다.
+
 ## 4. 글을 검사할 때
 
 ```python

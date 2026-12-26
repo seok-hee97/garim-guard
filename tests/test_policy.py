@@ -209,12 +209,14 @@ def test_every_key_that_is_not_plain_text_says_how_to_write_it(
 
 def test_every_shipped_policy_and_complete_example_loads(tmp_path: Path) -> None:
     """키 규칙이 좁아져도 함께 내는 정책과 문서의 예시는 그대로 실린다."""
-    shipped = [Path("config/policy.yaml"), *sorted(Path("garim/policy/profiles").glob("*.yaml"))]
+    root = Path(__file__).resolve().parent.parent  # 어느 디렉터리에서 돌려도 같은 파일을 본다
+    profiles = sorted((root / "garim/policy/profiles").glob("*.yaml"))
+    shipped = [root / "config/policy.yaml", *profiles]
     assert {path.stem for path in shipped} == {"policy", *schema.BUILTIN_PROFILES}
     for path in shipped:
         load_policy(path)
     shown = []
-    for page in [Path("README.md"), *sorted(Path("docs").rglob("*.md"))]:
+    for page in [root / "README.md", *sorted((root / "docs").rglob("*.md"))]:
         for block in re.findall(r"```ya?ml\n(.*?)```", page.read_text(encoding="utf-8"), re.S):
             if not re.search(r"^version:", block, re.M):
                 continue  # 정책의 한 토막이거나 다른 도구의 설정이다

@@ -819,3 +819,31 @@ def test_a_masked_answer_that_was_not_returned_is_not_recorded_as_masked(
         audit.close()
     assert (status, json.loads(answer)["action"]) == (200, "BLOCKED")
     assert (event["verdict"], event["masked"]) == ("block", {}), "가린 글을 돌려주지 못했다"
+
+
+@pytest.mark.parametrize("direction", ["request", "response"])
+def test_known_limitation_a_too_deep_guardrail_call_is_recorded_without_its_direction(
+    tmp_path: Path, direction: str
+) -> None:
+    """너무 깊은 본문은 읽지 않은 것으로 다룬다 — 기록에 방향도 호출 ID 도 실리지 않는다.
+
+    ★ 독립 검토(2026-12-26, 셋째 차례) — 응답 쪽 호출도 `direction: request` 로, `call_id` 없이
+      `block` 으로 남는다. 상한 뒤라 고치지 않고 문서(OPERATIONS 5절 · CHANGELOG)에 적었다. 읽힌
+      본문에서 방향과 호출 ID 를 꺼내 적도록 고치면 이 테스트를 바꾼다.
+    """
+    audit = AuditLog(tmp_path)
+    service = GuardrailService(audit=audit)
+    server = serve(service, "127.0.0.1", 0, post_paths=frozenset({GUARDRAIL_PATH}))
+    port = _start(server)
+    try:
+        body = _guardrail_body(direction, '"texts": ["hi"], "zzz": @@')
+        status, headers, answer = _post(port, GUARDRAIL_PATH, _fill(body, LIMIT + 1, "array", "x"))
+        event = _event(tmp_path, headers["X-Garim-Request-Id"])
+    finally:
+        server.shutdown()
+        server.server_close()
+        audit.close()
+    assert (status, json.loads(answer)["action"]) == (200, "BLOCKED")
+    assert (event["direction"], event.get("call_id")) == ("request", None)
+    assert event["verdict"] == "block"
+    assert event["degraded_reasons"] == ["request_uninspectable"]
