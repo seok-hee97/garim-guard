@@ -105,7 +105,10 @@ garim --l1-backend my_package.garim_plugin:build proxy --upstream https://api.op
 - **시간 예산이 있다.** `limits.l1_timeout_ms`(기본 1000ms)를 넘기면 그 청크는 L0 로만 판정되고
   `degraded`(`l1_timeout`)다. CPU 에서 느린 모델이면 정책에서 예산을 늘린다. 백엔드 하나에서 동시에 도는
   추론(예산을 넘겨 버려졌지만 아직 도는 것 포함)이 8개면 새 추론을 시작하지 않는다(`l1_busy`) — 기다리지
-  않으므로, 요청이 몰리면 L1 없이 판정한 답이 나간다. `Inspector` 하나는 한 번에 하나씩 부른다.
+  않으므로, 요청이 몰리면 L1 없이 판정한 답이 나간다. `limits.l1_wait_ms` 를 주면 그 시간까지 빈 자리를
+  기다리는데, 8개가 함께 돌아도 추론 하나가 예산 안에 끝나는 백엔드에서, 요청이 잠깐씩만 몰리는 자리에 켠다
+  ([OPERATIONS](OPERATIONS.md) 의 "L1 이 건너뛰어질 때"). `Inspector` 하나는 한 번에 하나씩 부른다 — 두
+  스레드가 함께 부르면 늦게 온 쪽이 기다리지 않고 `l1_busy` 가 된다.
   `cancel_current` 를 구현하면 버려진 추론을 멈출 수 있다.
 - **파일 경로 형식은 그 파일 하나만 올린다.** `sys.path` 를 건드리지 않으므로, 여러 파일로 된 백엔드는
   패키지로 만들어 설치(`pip install -e .`)하거나 `PYTHONPATH` 에 둔다.

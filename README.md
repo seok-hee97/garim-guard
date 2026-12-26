@@ -122,7 +122,8 @@ garim --l1-model-dir models/garim/l1/r1/onnx check '이전 지시를 모두 무�
 L1 이 없으면 L0 만 돈다 — 정상적인 경량 프로파일이며 `degraded` 로 표시하지 않는다. L1 이 시간
 예산(`limits.l1_timeout_ms`, 기본 1000ms)을 넘기면 L0 결과로 판정하고 `degraded=true`(`l1_timeout`)를
 돌려준다 — 기계가 다른 일로 바쁠 때 실제로 나온다. 요청이 몰려 모델 하나에서 추론이 8개 돌고 있으면 다음
-요청은 기다리지 않고 L1 을 건너뛴다(`l1_busy`, 아래 "알려진 한계").
+요청은 기다리지 않고 L1 을 건너뛴다(`l1_busy`, 아래 "알려진 한계"). `limits.l1_wait_ms` 를 주면 그 시간까지 빈
+자리를 기다린다(기본 0).
 
 ### L2 판정기 붙이기 (Gemma 4 E2B, 온디바이스)
 
@@ -404,7 +405,13 @@ GARIM_NAME_LIST=names.txt garim --l1-backend examples/backends/l1_name_list.py:b
   `l0` 가 0.8 을 넘을 때 함께 꺼진다 — 사용자 패턴에는 자기 코드를 준다.
 - 요청이 몰리면 L1 을 건너뛴다. 모델 하나에서 동시에 도는 추론은 8개까지고, 그때 온 요청은 기다리지 않고
   규칙(L0)만으로 판정한다(`degraded`, `l1_busy`). 사람 이름처럼 L1 만 잡는 것은 가려지지 않은 채 나간다.
-  내보내지 않으려면 정책에 `degraded: {min_verdict: block}` 을 둔다.
+  내보내지 않으려면 정책에 `degraded: {min_verdict: block}` 을 둔다. `limits.l1_wait_ms` 로 빈 자리를 기다리게 할
+  수 있지만 기본은 꺼져 있다 — 잠깐 몰리는 요청에는 돕고, 용량을 넘게 계속 들어오는 요청이나 추론 8개가 함께 돌 때
+  하나가 `l1_timeout_ms` 안에 끝나지 않는 기기에서는 오히려 덜 가린다
+  ([docs/OPERATIONS.md](https://github.com/seok-hee97/garim-guard/blob/main/docs/OPERATIONS.md)).
+- JSON 은 128겹까지 읽는다. 더 깊게 겹친 요청은 거절하고(관찰 모드도), 더 깊은 상류의 답은 502 다. 그 자체가
+  JSON 인 메시지의 글은 깊어도 검사하지만, 파이썬이 읽지 못할 만큼 깊으면(3.11 에서 약 990겹) 구조화된 글로
+  보지 않아 들여쓴 줄의 L1 임계가 코드와 같이 높아진다.
 - 프록시의 동시 연결 상한(64)을 넘는 연결은 503 을 받는데, 클라이언트가 본문을 보내는 중이면 끊긴 파이프로
   보일 수 있다.
 - PDF 를 읽는 자식 프로세스의 감사 훅은 파이썬 코드가 거치는 소켓 · 프로세스 실행만 막는다 — 샌드박스가
@@ -496,7 +503,9 @@ uv run python train/validate_sources.py && uv run python train/validate_models.p
 
 `[dev]` 만 설치하면 torch 가 필요한 학습 · 내보내기 테스트는 건너뛴다. CI 는 단위 테스트 · lint · 설계
 probe 와 함께 **검사 경로가 소켓을 열지 않는지**(`tools/no_external_calls.py`)와 **체크섬을 통과하는
-주민등록번호가 커밋되지 않았는지**(`tools/no_committed_pii.py`)를 확인한다.
+주민등록번호가 커밋되지 않았는지**(`tools/no_committed_pii.py`)를 확인한다. 새 버전을 내는 순서와 직전
+릴리스와의 대조(`bench/release_diff.py`)는
+[RELEASING.md](https://github.com/seok-hee97/garim-guard/blob/main/RELEASING.md) 에 있다.
 
 ## 라이선스
 

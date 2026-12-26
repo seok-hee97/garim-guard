@@ -36,6 +36,9 @@ class PolicyEngine:
         # 만든 뒤에 고친 정책 객체는 스키마의 검증을 거치지 않는다.
         if attacks := config.masked_attack_codes():
             raise ValueError(f"attack codes cannot be masked: {attacks}; use warn or block")
+        # ★ 0.3.0 검토 — 닿지 못하는 임계는 `Guard` 만 다시 봤다. 만든 뒤에 `l1_pii = 0.95` 로 고친
+        #   정책을 `Inspector` 나 프록시에 주면 L1 의 이름 · 주소 탐지가 아무 말 없이 모두 꺼졌다.
+        config.thresholds.check_reachable()
         self.config = config
         # ★ 같은 코드의 사용자 패턴이 여럿이면 마지막 것이 이겼다 — 기본 코드(L-CT-03)를 공유하는
         #   block 패턴이 뒤의 mask 패턴에 묻혔다(전수 검토). 가장 무거운 모드를 쓴다.

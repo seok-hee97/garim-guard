@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 import threading
 import unicodedata
+from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from time import perf_counter
@@ -32,6 +33,7 @@ from garim.normalize.chain import (
 from garim.normalize.offsets import to_source_span
 from garim.policy.codes import L1_PII_SCALE
 from garim.policy.engine import PolicyEngine
+from garim.policy.schema import Limits
 from garim.segment.chunk import Chunk, chunk_text
 
 
@@ -80,7 +82,10 @@ def l1_windows(text: str, backend: object, *, chunk_size: int, chunk_overlap: in
 
 @dataclass(slots=True)
 class L1Budget:
-    """검사 하나가 조각의 첫 창 밖에 더 돌릴 수 있는 창 수. 다 쓰면 `exhausted`.
+    """검사 하나의 조각들이 나눠 쓰는 것 — 첫 창 밖에 더 돌릴 창 수와, L1 자리를 기다릴 시간.
+
+    `windows` 를 다 쓰면 `exhausted`. `wait_seconds` 는 기다린 만큼 줄고 다시 늘지 않는다 — 멈춘
+    백엔드에 긴 글을 보내도 검사 하나가 자리를 기다리는 시간은 모두 더해 `limits.l1_wait_ms` 다.
 
     조각마다 첫 창은 조각 상한(`limits.max_l1_chunks`, `_select_l1_jobs` 가 조각을 고르게
     고른다)이 세고, 정규화본이 창 하나를 넘는 조각의 나머지 창을 이 예산이 센다(같은
@@ -96,37 +101,121 @@ class L1Budget:
     """
 
     windows: int
+    wait_seconds: float
     exhausted: bool = False
 
 
+def l1_wait_seconds(limits: Limits) -> float:
+    """검사 하나가 L1 자리를 기다릴 수 있는 시간(`limits.l1_wait_ms`) — 잠금이 받는 데까지다."""
+    return min(limits.l1_wait_ms, threading.TIMEOUT_MAX * 1000) / 1000
+
+
 class L1BusyError(RuntimeError):
-    """A previous timed-out inference still owns the bounded L1 worker."""
+    """L1 을 시작하지 못했다 — 이 파이프라인의 앞선 추론이 아직 돌거나, 백엔드에 빈 자리가 없다."""
 
 
-# 백엔드마다 돌고 있는 추론 수(예산을 넘겨 버려진 것 포함). id(백엔드) 로 센다 — 도는 워커가
-# 백엔드를 붙잡고 있으므로 수가 0 이 될 때까지 id 가 바뀌지 않는다. 상한은 프록시의 동시 요청을
-# 받을 만큼 두되, 끝나지 않는 백엔드가 스레드를 끝없이 쌓지 못하게 한다.
-_INFLIGHT: dict[int, int] = {}
-_INFLIGHT_LOCK = threading.Lock()
+class _Ticket:
+    """자리를 청한 추론 하나. `called` 는 자리를 받을 때 풀린다 — 기다리는 쪽이 여기서 잔다."""
+
+    __slots__ = ("called", "key")
+
+    def __init__(self, key: int) -> None:
+        self.key = key
+        self.called = threading.Lock()
+        self.called.acquire()
+
+
+class _SlotQueue:
+    """백엔드마다 추론 자리 `cap` 개와, 자리를 기다리는 줄.
+
+    `lines[key]` 는 (자리를 쥔 번호표, 기다리는 번호표) 다. 번호표의 상태는 어느 쪽에 들어 있느냐가
+    전부라, `release` 는 몇 번을 불러도, 어느 때에 불러도 된다. 자리는 `_hand_over` 한 곳에서만,
+    줄의 맨 앞에게 바로 넘어간다 — 새로 온 요청이 앞지르지 못하고, 받는 하나만 깨운다.
+
+    id(백엔드) 로 센다 — 도는 워커와 기다리는 쪽이 백엔드를 붙잡고 있으므로 줄이 빌 때까지 id 가
+    바뀌지 않는다. 예산을 넘겨 버려진 추론도 끝날 때까지 자리를 쥔다.
+    """
+
+    def __init__(self, cap: int) -> None:
+        self.cap = cap
+        self.lines: dict[int, tuple[set[_Ticket], deque[_Ticket]]] = {}
+        self._lock = threading.Lock()
+
+    def acquire(self, ticket: _Ticket, budget: L1Budget) -> bool:
+        """자리를 잡으면 True. 없으면 `budget.wait_seconds` 까지 기다리고, 기다린 만큼을 뺀다."""
+        if self.enter(ticket, wait=budget.wait_seconds > 0):
+            return True
+        if budget.wait_seconds <= 0:
+            return False
+        started = perf_counter()
+        try:
+            called = self._sleep(ticket, budget.wait_seconds)
+        finally:
+            budget.wait_seconds = max(budget.wait_seconds - (perf_counter() - started), 0.0)
+        if called:
+            return True
+        budget.wait_seconds = 0.0  # 시계의 오차로 남은 조각을 다음 조각이 다시 기다리지 않게
+        return self.settle(ticket)
+
+    def _sleep(self, ticket: _Ticket, seconds: float) -> bool:
+        """자리를 받을 때까지 잔다. 시간 안에 받지 못하면 False."""
+        return ticket.called.acquire(timeout=seconds)
+
+    def enter(self, ticket: _Ticket, *, wait: bool) -> bool:
+        """빈 자리가 있으면 잡고 True. 없으면 False 이고, `wait` 이면 줄 끝에 선다."""
+        with self._lock:
+            holding, waiting = self.lines.setdefault(ticket.key, (set(), deque()))
+            if not wait and len(holding) >= self.cap:
+                return False
+            waiting.append(ticket)
+            self._hand_over(holding, waiting)
+            return ticket in holding
+
+    def settle(self, ticket: _Ticket) -> bool:
+        """기다리기를 그만둔다. 그 사이 자리를 받았으면 True — 쓰거나 `release` 로 넘긴다."""
+        with self._lock:
+            line = self.lines.get(ticket.key)
+            if line is not None and ticket in line[0]:
+                return True
+            self._remove(ticket)
+            return False
+
+    def release(self, ticket: _Ticket) -> None:
+        """자리를 내놓거나 줄에서 빠진다. 둘 다 아니면 아무 일도 없다."""
+        with self._lock:
+            self._remove(ticket)
+
+    def _remove(self, ticket: _Ticket) -> None:
+        line = self.lines.get(ticket.key)
+        if line is None:
+            return
+        holding, waiting = line
+        if ticket in holding:
+            holding.remove(ticket)
+        elif ticket in waiting:
+            waiting.remove(ticket)
+        self._hand_over(holding, waiting)
+        if not holding:  # 자리가 비면 줄도 비어 있다
+            del self.lines[ticket.key]
+
+    def _hand_over(self, holding: set[_Ticket], waiting: deque[_Ticket]) -> None:
+        while waiting and len(holding) < self.cap:
+            ticket = waiting.popleft()
+            holding.add(ticket)
+            ticket.called.release()
+
+
+# 상한은 프록시의 동시 요청을 받을 만큼 두되, 끝나지 않는 백엔드가 스레드를 끝없이 쌓지 못하게 한다.
 MAX_INFLIGHT_PER_BACKEND = 8
-
-
-def _release_inflight(key: int | None) -> None:
-    if key is None:
-        return
-    with _INFLIGHT_LOCK:
-        remaining = _INFLIGHT.get(key, 1) - 1
-        if remaining > 0:
-            _INFLIGHT[key] = remaining
-        else:
-            _INFLIGHT.pop(key, None)
+_SLOTS = _SlotQueue(MAX_INFLIGHT_PER_BACKEND)
 
 
 def _call_with_deadline(
-    func: Callable[[], _T],
+    func: Callable[[float], _T],
     budget_seconds: float,
     *,
     gate: threading.Lock,
+    wait: L1Budget,
     on_timeout: Callable[[int | None], None] | None = None,
     owner: object | None = None,
 ) -> _T:
@@ -155,33 +244,72 @@ def _call_with_deadline(
       백엔드에 동시 요청 12개를 보내면 버려진 추론 12개가 살아 있었다. 처음 고친 판은 시간
       초과 **뒤에** 세어서 한꺼번에 몰린 요청은 다 통과했다(재검토). 이제 `owner`(백엔드)마다
       도는 추론을 **시작 전에** 세고 상한이면 시작하지 않는다(`l1_busy`).
+
+    ★ 2026-12-26 — 상한이면 바로 포기하므로(0.1.3 부터), 50ms 걸리는 백엔드에 동시 요청 12개를
+      보내면 4개는 이름이 든 원문이 allow 로 나간다. 정책에 `limits.l1_wait_ms` 를 적으면 자리를
+      기다린다(`_SlotQueue`). 기본은 여전히 기다리지 않는다 — 켜면 오히려 덜 가리는 기계가 있다
+      (까닭은 그 필드에 적었다). 배포하지 않은 첫 판(f33a7a9)은 기다린 시간을 추론의 예산에서 뺐다 —
+      늦게 자리를 잡은 요청이 끝낼 수 없는 추론을 시작해 시간 초과가 나고, 그 추론이 자리를 쥐고
+      있어 기다리지 않는 판이라면 가렸을 다음 요청까지 놓쳤다. 그래서 둘을 나눈다: 기다림은
+      `wait`(검사 하나가 나눠 쓴다)에서만 빼고, `budget_seconds` 는 추론이 시작될 때부터 잰다.
+      `func` 는 그 끝 시각을 받는다.
+
+    자리와 gate 를 잡는 순서는 기다리느냐로 갈린다. 기다리지 않는 검사는 0.3.0 처럼 자리부터 본다 —
+    상한이면 gate 를 건드리지 않고 `l1_busy` 다. 기다리는 검사는 gate 부터 잡는다 — 앞선 추론이 도는
+    파이프라인은 자리를 받아도 시작할 수 없으니 줄에 서지 않고 바로 `l1_busy` 다.
+
+    ★ 같은 날의 검토 — 처음에는 기다리지 않는 검사도 gate 부터 잡아서, 상한에 닿은 검사를 Ctrl-C 로
+      끊으면 gate 가 잠긴 채 남을 수 있었다(신호 40,048번에 330번, 0.3.0 은 0번). 그 `Inspector` 는
+      다시는 L1 을 돌지 않고 이름을 그대로 내보낸다.
     """
-    key = None if owner is None else id(owner)
-    if key is not None:
-        with _INFLIGHT_LOCK:
-            if _INFLIGHT.get(key, 0) >= MAX_INFLIGHT_PER_BACKEND:
-                raise L1BusyError("too many L1 inferences in flight on this backend")
-            _INFLIGHT[key] = _INFLIGHT.get(key, 0) + 1
-    if not gate.acquire(blocking=False):
-        _release_inflight(key)
-        raise L1BusyError("previous L1 inference is still running")
+    slots = _SLOTS
+    ticket = None if owner is None else _Ticket(id(owner))
     box: dict[str, object] = {}
+    gated = False
+    # 자리와 gate 를 내놓을 쪽 — 이것을 먼저 잡은 한쪽만 내놓는다. `start()` 가 스레드를 띄운 뒤에
+    # Ctrl-C 로 끊기면 부른 쪽과 워커가 저마다 내놓아, 그 사이 다음 검사가 잡은 gate 까지 풀렸다.
+    claim = threading.Lock()
+
+    def no_slot() -> bool:
+        nonlocal ticket
+        if ticket is None or slots.acquire(ticket, wait):
+            return False
+        ticket = None  # 자리에도 줄에도 없다 — 내놓을 것이 없으니 줄의 잠금을 다시 잡지 않는다
+        return True
+
+    def give_back() -> None:
+        """든 것을 모두 내놓는다 — 도중에 끊겨도 다시 부르면 나머지를 내놓는다."""
+        nonlocal gated
+        if gated:
+            gated = False
+            gate.release()
+        if ticket is not None:
+            slots.release(ticket)
 
     def runner() -> None:
+        if not claim.acquire(blocking=False):
+            return  # 부른 쪽이 이미 그만두었다
         try:
-            box["value"] = func()
+            box["value"] = func(deadline)
         except BaseException as exc:  # 워커의 예외를 호출자 스레드로 옮긴다
             box["error"] = exc
         finally:
-            gate.release()
-            _release_inflight(key)
+            give_back()
 
-    worker = threading.Thread(target=runner, daemon=True, name="garim-l1")
+    may_wait = wait.wait_seconds > 0
     try:
+        if not may_wait and no_slot():
+            raise L1BusyError("too many L1 inferences in flight on this backend")
+        gated = gate.acquire(blocking=False)
+        if not gated or (may_wait and no_slot()):
+            give_back()  # 빈손으로 알린다 — 여기서 끊기면 아래에서 한 번 더 내놓는다
+            raise L1BusyError("previous L1 inference is still running, or no slot came free")
+        worker = threading.Thread(target=runner, daemon=True, name="garim-l1")
+        deadline = perf_counter() + budget_seconds
         worker.start()
     except BaseException:
-        gate.release()
-        _release_inflight(key)
+        if claim.acquire(blocking=False):
+            give_back()
         raise
     worker.join(budget_seconds)
     if worker.is_alive():
@@ -578,11 +706,12 @@ class DetectionPipeline:
                 l1_budget.windows -= len(windows) - 1
         if windows:
             l1_started = perf_counter()
-            budget = self.policy.config.limits.l1_timeout_ms / 1000 * len(windows)
-            deadline = perf_counter() + budget
+            limits = self.policy.config.limits
+            budget = limits.l1_timeout_ms / 1000 * len(windows)
+            waiting = L1Budget(0, l1_wait_seconds(limits)) if l1_budget is None else l1_budget
             try:
                 l1_findings = _call_with_deadline(
-                    lambda: self._l1_findings(
+                    lambda deadline: self._l1_findings(
                         bundle,
                         origin=origin,
                         content_type=content_type,
@@ -591,6 +720,7 @@ class DetectionPipeline:
                     ),
                     budget,
                     gate=self._l1_gate,
+                    wait=waiting,
                     on_timeout=self._cancel_l1,
                     owner=self.l1_backend,
                 )

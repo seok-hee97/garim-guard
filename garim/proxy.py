@@ -65,6 +65,7 @@ from garim.detect.l1 import L1Backend
 from garim.detect.l2 import L2Backend
 from garim.detect.rules import detect_kr_pii, detect_secrets
 from garim.errors import GarimError
+from garim.json_depth import within_depth
 from garim.mask.vault import Vault
 from garim.models import CheckResult, Origin, Segment, Verdict
 from garim.policy.codes import CODE_NAMES
@@ -815,7 +816,7 @@ def _parse_arguments(index: int, arguments: Any) -> Any:
         # 바이트와 우리가 검사한 바이트가 갈린다.
         raise ProxyError(400, f"messages[{index}] tool call arguments must be a JSON string")
     try:
-        parsed = json.loads(arguments, object_pairs_hook=_unique_object)
+        parsed = within_depth(json.loads(arguments, object_pairs_hook=_unique_object))
     except _RepeatedKeyError as exc:
         raise ProxyError(
             400, f"messages[{index}] tool call arguments repeat a key; request was not forwarded"
@@ -1352,6 +1353,8 @@ class _Inspected:
         }
 
 
+# 상류의 답을 쓸 수 없을 때의 문장.
+_NOT_JSON = "upstream returned a body that is not JSON"
 # 검사할 수 없어 거절하는(관찰 모드에서는 "거절했을") 요청의 사유 이름.
 UNINSPECTABLE = "request_uninspectable"
 # 검사하다가 예상하지 못한 예외가 났다 — 가림의 결함이거나 자원이 모자란 것이다.
@@ -1476,13 +1479,23 @@ class InspectionService:
             "audit": self.recorder.audit is not None,
         }
 
-    def inspect(self, payload: dict[str, Any], *, vault: Vault | None = None) -> _Inspected:
-        """`messages` 와 그 밖의 필드 · 첨부를 검사한다. 보내지도 복원하지도 않는다."""
+    def inspect(
+        self, payload: dict[str, Any], *, vault: Vault | None = None, measured: bool = False
+    ) -> _Inspected:
+        """`messages` 와 그 밖의 필드 · 첨부를 검사한다. 보내지도 복원하지도 않는다.
+
+        `measured` 는 받은 본문의 깊이를 부른 쪽이 이미 쟀다는 뜻이다 — 가드레일은 본문을 옮겨
+        담으며 두 겹을 더하므로, 여기서 다시 재면 상한 바로 아래의 본문을 거절한다.
+        """
         started = time.perf_counter()
         # ★ 독립 검토(0.3.0) — 검사할 글을 받은 dict 에서 뽑고 보낼 사본은 그 뒤에 떠서, 검사하는
         #   동안 앱이 `messages` 에 더한 글이 검사 없이 `outbound` 에 실렸다. 사본에서 뽑는다.
-        segments_from_messages(payload.get("messages"))  # 모양부터 본다
         try:
+            # ★ 독립 검토(2026-12-26) — 모양을 보는 줄이 이 `try` 밖에 있어서, 깊은 `role` 에 부른
+            #   `str()` 의 예외가 샜다(프록시 500, `Guard.check_request` 는 `RecursionError`).
+            if not measured:
+                within_depth(payload)
+            segments_from_messages(payload.get("messages"))  # 모양부터 본다
             working = _working_copy(payload)
         except RecursionError as exc:
             raise ProxyError(400, "request is nested too deeply") from exc
@@ -1650,6 +1663,15 @@ class InspectionService:
     ) -> tuple[int, dict[str, Any], dict[str, str]]:
         raise NotImplementedError
 
+    # 너무 깊어 읽지 않은 본문에 판정으로 답하는 길 — `dispatch` 와 같은 모양이고 `payload` 는 빈
+    # dict 다. 없으면 JSON 이 아닌 본문과 같이 400 이다.
+    dispatch_too_deep: Any = None
+
+    def unwritable(self, trace: dict[str, Any]) -> tuple[int, dict[str, Any], dict[str, str]]:
+        """만든 답을 JSON 으로 쓰지 못했을 때 대신 보낼 답 — 상류의 답이 JSON 이 아닌 때와 같다."""
+        trace["outcome"] = "upstream_error"
+        return 502, {"error": {"message": _NOT_JSON}}, {}
+
 
 class ProxyService(InspectionService):
     """검사 → (허용 시) 상류 전달 → 복원. 전송은 `sender` 로 주입해 테스트한다."""
@@ -1709,7 +1731,7 @@ class ProxyService(InspectionService):
                 raw = _read_bounded(response, self.config.timeout_seconds)
             if deadline.expired:  # 길이를 적지 않은 본문은 끊긴 곳이 끝처럼 보인다
                 raise ProxyError(504, "upstream response took too long")
-            return json.loads(raw)
+            return within_depth(json.loads(raw))
         except urllib.error.HTTPError as exc:
             if not 400 <= exc.code < 600:
                 raise ProxyError(
@@ -1723,7 +1745,7 @@ class ProxyService(InspectionService):
             except (OSError, http.client.HTTPException):
                 raw = b""  # 본문을 못 읽어도 상태 코드는 안다 — 500 으로 덮지 않는다
             try:
-                detail: Any = json.loads(raw.decode("utf-8"))
+                detail: Any = within_depth(json.loads(raw.decode("utf-8")))
             except (ValueError, RecursionError):
                 # UnicodeDecodeError · JSONDecodeError · 깊게 겹친 오류 본문(`[[[[…`).
                 detail = raw.decode("utf-8", errors="replace")[:1000]
@@ -1738,7 +1760,7 @@ class ProxyService(InspectionService):
             raise ProxyError(502, f"upstream is unreachable: {exc}") from exc
         except (ValueError, RecursionError) as exc:
             # UnicodeDecodeError · JSONDecodeError · 4,300자리 넘는 정수(ValueError) · 깊은 중첩.
-            raise ProxyError(502, "upstream returned a body that is not JSON") from exc
+            raise ProxyError(502, _NOT_JSON) from exc
         finally:
             deadline.cancel()
 
@@ -1887,6 +1909,7 @@ def _restore_choices(response: Any, vault: Any, json_content: bool = False) -> t
         fields = {}
         for key, item in message.items():
             try:
+                within_depth(item)
                 if json_content and key == "content" and isinstance(item, str):
                     text, lost = _restore_arguments(item, vault)
                     value: Any = {key: text}
@@ -1976,7 +1999,7 @@ def _restore_arguments(arguments: str, vault: Any) -> tuple[str, bool]:
         return arguments, lost or value != arguments
 
     try:
-        json.loads(arguments)
+        within_depth(json.loads(arguments))
     except json.JSONDecodeError:
         return vault.restore_with_status(arguments)
     except (ValueError, RecursionError):
@@ -2033,6 +2056,7 @@ def _utf8(text: str) -> bytes:
 # 루프백에 묶인 서버가 GET 에서 받는 `Host` — 이름이 다르면 DNS 리바인딩으로 온 브라우저다.
 _LOOPBACK_HOST = re.compile(r"(?:localhost|127(?:\.\d{1,3}){3}|\[::1\])(?::\d{1,5})?", re.I)
 _GET_PATHS = frozenset({"/health", "/ready", "/metrics"})
+_REQUEST_ID = "X-Garim-Request-Id"
 
 
 def _loopback_address(address: Any) -> bool:
@@ -2088,8 +2112,27 @@ class _Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(encoded)
 
-    def _reply(self, status: int, body: dict[str, Any], headers: dict[str, str]) -> None:
-        encoded = _utf8(json.dumps(body, ensure_ascii=False))
+    def _reply(
+        self,
+        status: int,
+        body: dict[str, Any],
+        headers: dict[str, str],
+        trace: dict[str, Any] | None = None,
+    ) -> int:
+        """답을 쓰고, 실제로 보낸 상태를 돌려준다.
+
+        ★ 독립 검토(2026-12-26) — 읽히지만 다시 쓸 수 없는 상류의 답(3.14 에서 약 35,000~37,200겹)
+          에 `json.dumps` 의 예외가 새어, 앱은 응답을 받지 못했는데 기록에는 `forwarded` · 200 이
+          남았고 답의 키 이름이 트레이스백으로 stderr 에 찍혔다. 이제 그런 답은 읽을 때 거른다
+          (`within_depth`). 이것은 그 규칙과 따로 두는 안전망이다.
+        """
+        try:
+            encoded = _utf8(json.dumps(body, ensure_ascii=False))
+        except Exception:
+            status, body, extra = self.service.unwritable({} if trace is None else trace)
+            encoded = _utf8(json.dumps(body, ensure_ascii=False))
+            # 못 쓴 답의 헤더(판정 · 사유)는 버린다 — 요청 ID 만 남긴다.
+            headers = extra | {k: v for k, v in headers.items() if k == _REQUEST_ID}
         self.service.recorder.http(status)
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -2097,6 +2140,7 @@ class _Handler(BaseHTTPRequestHandler):
         self._send_headers(headers)
         self.end_headers()
         self.wfile.write(encoded)
+        return status
 
     def _refuse_unread(self, status: int, message: str) -> None:
         """본문을 읽지 않고 거절한다 — 연결을 닫는다.
@@ -2192,21 +2236,24 @@ class _Handler(BaseHTTPRequestHandler):
             self.close_connection = True
             self._reply(408, {"error": {"message": "request body did not arrive in time"}}, {})
             return
+        service = self.service
+        dispatch = service.dispatch
         try:
-            payload = json.loads(raw.decode("utf-8"))
-        except (ValueError, RecursionError):
+            payload = within_depth(json.loads(raw.decode("utf-8")))
+        except (ValueError, RecursionError) as exc:
             # UnicodeDecodeError · JSONDecodeError · 4,300자리 넘는 정수(ValueError) · 깊은 중첩.
             # ★ 전수 검토 — 뒤의 둘은 응답 없이 연결이 끊겼다.
-            self._reply(400, {"error": {"message": "body is not valid JSON"}}, {})
-            return
+            if not isinstance(exc, RecursionError) or service.dispatch_too_deep is None:
+                self._reply(400, {"error": {"message": "body is not valid JSON"}}, {})
+                return
+            payload, dispatch = {}, service.dispatch_too_deep
         if not isinstance(payload, dict):
             self._reply(400, {"error": {"message": "body must be a JSON object"}}, {})
             return
 
         # 여기부터는 검사에 들어간 요청이다 — 어떻게 끝나든 기록 하나를 남긴다(값은 싣지 않는다).
-        service = self.service
         trace: dict[str, Any] = {"request_id": uuid.uuid4().hex, "outcome": "refused"}
-        identity = {"X-Garim-Request-Id": trace["request_id"]}
+        identity = {_REQUEST_ID: trace["request_id"]}
         started = time.perf_counter()
         status = 500
         if not service.recorder.begin(service.endpoint, trace):
@@ -2215,10 +2262,10 @@ class _Handler(BaseHTTPRequestHandler):
             return
         try:
             try:
-                status, body, headers = service.dispatch(payload, self.headers, trace)
+                status, body, headers = dispatch(payload, self.headers, trace)
             except ProxyError as exc:
                 status = exc.status
-                self._reply(status, exc.body(), {**exc.headers, **identity})
+                status = self._reply(status, exc.body(), {**exc.headers, **identity}, trace)
                 return
             except Exception as exc:  # 검사 실패를 조용히 통과시키지 않는다(§3.6)
                 status = 500
@@ -2240,7 +2287,7 @@ class _Handler(BaseHTTPRequestHandler):
                     return
                 self._reply_sse(rendered, headers)
                 return
-            self._reply(status, body, headers)
+            status = self._reply(status, body, headers, trace)
         finally:
             service.recorder.finish(trace, status, time.perf_counter() - started)
 

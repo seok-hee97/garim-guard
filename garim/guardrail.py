@@ -44,7 +44,8 @@ generic_guardrail_api/` 와 `litellm/types/proxy/guardrails/guardrail_hooks/` �
    `fail_on_error: false` 설정이 그 요청을 검사 없이 통과시킨다 — `BLOCKED` 로 답한다. 검사할 수
    없는 모양의 내용, 검사하다 난 예외, 항목이 너무 많은 요청이 모두 그렇다. 본문을 읽고 방향
    (`input_type`)을 안 뒤부터의 일이다 — 그 전의 거절(틀린 키 401, 너무 큰 본문 413, JSON 이 아닌
-   본문 · 모르는 방향 400)은 HTTP 오류로 남는다.
+   본문 · 모르는 방향 400)은 HTTP 오류로 남는다. 너무 깊은 본문만은 방향을 몰라도 `BLOCKED` 다
+   (`dispatch_too_deep`).
 6. **호출 ID 가 없으면 가려서 돌려주지 않는다.** 되돌릴 수 없고, LiteLLM 이 호출 ID 없이 넘기는 경로
    가운데에는 가린 글을 받고도 원문을 보내는 것이 있다(1.115.0 의 이미지 생성). 가릴 값이 있으면
    막는다.
@@ -67,6 +68,7 @@ from typing import Any
 from garim.audit import AuditLog, call_id
 from garim.detect.l1 import L1Backend
 from garim.detect.l2 import L2Backend
+from garim.json_depth import within_depth
 from garim.mask.vault import Vault
 from garim.proxy import (
     INSPECTION_FAILED,
@@ -601,10 +603,31 @@ class GuardrailService(InspectionService):
     ) -> tuple[int, dict[str, Any], dict[str, str]]:
         return self.handle(payload, trace)
 
+    def dispatch_too_deep(
+        self, payload: dict[str, Any], request_headers: Any, trace: dict[str, Any]
+    ) -> tuple[int, dict[str, Any], dict[str, str]]:
+        """본문이 너무 깊다 — 읽지 않았으므로 방향도 모른다. 요청이라고 보고 막는다.
+
+        ★ 독립 검토(2026-12-26) — HTTP 400 으로 답해서, 게이트웨이의 `fail_on_error: false` 가 그
+          요청을 검사 없이 통과시켰다.
+        """
+        return 200, *self._refuse(trace, UNINSPECTABLE)
+
+    def unwritable(self, trace: dict[str, Any]) -> tuple[int, dict[str, Any], dict[str, str]]:
+        """만든 답을 JSON 으로 쓰지 못했다 — 여기서도 오류가 아니라 판정으로 답한다."""
+        if trace.get("direction") == "response":
+            return self._untouched(trace, _RESTORE_FAILED)
+        trace.pop("masked", None)  # 가린 것을 돌려주지 못했다
+        return 200, *self._refuse(trace, INSPECTION_FAILED)
+
     def handle(
         self, payload: dict[str, Any], trace: dict[str, Any] | None = None
     ) -> tuple[int, dict[str, Any], dict[str, str]]:
         trace = {} if trace is None else trace
+        try:
+            within_depth(payload)
+        except RecursionError:
+            return self.dispatch_too_deep({}, None, trace)
         trace["outcome"] = "refused"
         direction = payload.get("input_type")
         # 문자열인지 먼저 본다 — 배열이 오면 집합에 넣어 보다가 TypeError(500)가 났다.
@@ -756,7 +779,7 @@ class GuardrailService(InspectionService):
         messages = pseudo["messages"]
         # 검사할 수 없는 내용(도구 호출 인자의 겹친 키, 가림이 예약한 글자 …)이면 여기서 예외가
         # 난다 — `handle` 이 판정으로 바꿔 답한다.
-        inspected = self.inspect(pseudo, vault=vault)
+        inspected = self.inspect(pseudo, vault=vault, measured=True)
         trace.update(inspected.trace())
         trace["outcome"] = "answered"
         headers = inspected.headers()

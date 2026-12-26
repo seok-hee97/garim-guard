@@ -35,6 +35,7 @@ from typing import Any
 
 from garim.errors import InvalidRequestError
 from garim.guard import Guard, RequestCheck
+from garim.json_depth import within_depth
 from garim.proxy import _blocked_body, _completion_shaped, note_failure, to_sse
 
 _CHECKED_PATH = "/chat/completions"
@@ -105,7 +106,7 @@ def _plan(guard: Guard, unchecked: tuple[str, ...], path: str, body: bytes) -> _
             "unchecked_paths to send it without inspection.",
         )
     try:
-        payload = json.loads(body)
+        payload = within_depth(json.loads(body))
     except (ValueError, RecursionError):
         return _refuse(400, "garim_invalid_request", "request body is not JSON; it was not sent")
     try:
@@ -141,7 +142,7 @@ def _settle(plan: _Plan, status: int, body: bytes) -> tuple[int, bytes, dict[str
     if not 200 <= status < 300:
         return status, body, headers
     try:
-        answer = json.loads(body)
+        answer = within_depth(json.loads(body))
         if plan.buffered and not _completion_shaped(answer):
             if isinstance(answer, dict) and isinstance(answer.get("error"), dict):
                 # 200 에 실은 상류의 오류 — 내용을 살린다. SDK 는 스트림에 실린 오류를 되풀이하지

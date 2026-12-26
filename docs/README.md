@@ -41,6 +41,7 @@
 | [TRAINING.md](TRAINING.md) | 자산 고정 → 코퍼스 → 교사 합의 → 봉인 → 학습 → 내보내기 · 평가 |
 | [RUNPOD.md](RUNPOD.md) | GPU(RunPod) 실행 절차와 실제 실행에서 겪은 문제 · 해시 대조값 |
 | [IMPLEMENTATION_STATUS.md](IMPLEMENTATION_STATUS.md) | 구성요소별 구현 상태와 남은 일 |
+| [../RELEASING.md](../RELEASING.md) | 릴리스 절차 — 테스트 · 직전 릴리스와의 대조 · 태그 · PyPI |
 
 ## 평가 원칙 — 모든 결과 문서에 적용
 

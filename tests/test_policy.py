@@ -1,6 +1,8 @@
 import ast
 import json
+import re
 import warnings
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -12,7 +14,8 @@ from garim import Guard, Inspector
 from garim.detect import rules
 from garim.detect.l1 import PII_LABEL_TO_CODE, L1Entity, L1Output
 from garim.models import Segment
-from garim.policy import PolicyConfig, codes, load_policy, schema
+from garim.policy import PolicyConfig, PolicyEngine, codes, load_policy, schema
+from garim.proxy import InspectionService
 
 PHONE = "010-" + "1234-5678"
 
@@ -119,6 +122,120 @@ def test_a_policy_with_a_duplicate_key_is_refused(
         load_policy(path)
     assert f"duplicate key '{key}'" in str(caught.value)
     assert f"line {line}," in str(caught.value)
+
+
+_TWO_ANCHORS = """content_type_policy:
+  code: &a {key_exclude: true}
+  log: &b {key_exclude: false}
+  prose:
+"""
+
+
+@pytest.mark.parametrize(
+    ("text", "problem", "line"),
+    [
+        # `TC1DTS0wMg==` 는 `L-CM-02` 의 base64 다.
+        ("codes:\n  L-CM-02: block\n  !!binary TC1DTS0wMg==: allow\n", "read as binary", 3),
+        ("codes:\n  L-CM-02: block\n  ? !!str {=: L-CM-02}\n  : allow\n", "read as value", 3),
+        ("codes:\n  L-CM-02: block\n  ? [L-CM-02]\n  : allow\n", "a list or a mapping", 3),
+        (_TWO_ANCHORS + "    <<: *a\n    !!merge x: *b\n", "duplicate key '<<'", 6),
+        (_TWO_ANCHORS + "    !!merge x: *a\n    !!merge y: *b\n", "duplicate key '<<'", 6),
+        # 전에도 스키마가 거부했지만 줄 번호가 없었다.
+        ("codes:\n  1234: block\n", "key '1234' read as int", 2),
+        ("version: 1\non: block\n", "key 'on' read as bool", 2),
+        ("codes:\n  ~: block\n", "key '~' read as null", 2),
+        ("codes:\n  1.5: block\n", "key '1.5' read as float", 2),
+        ("codes:\n  2026-01-01: block\n", "key '2026-01-01' read as timestamp", 2),
+    ],
+)
+def test_a_policy_key_that_is_not_text_is_refused(
+    tmp_path: Path, text: str, problem: str, line: int
+) -> None:
+    """★ 0.3.0 은 적힌 글자와 태그로 같은 키를 찾아서, 읽고 나면 같은 키가 되는 표기로 앞의 block 을
+    조용히 덮어쓸 수 있었다."""
+    path = tmp_path / "policy.yaml"
+    path.write_text(text, encoding="utf-8")
+    with pytest.raises(ValueError, match="cannot load policy") as caught:
+        load_policy(path)
+    assert problem in str(caught.value)
+    assert f"line {line}," in str(caught.value)
+
+
+_QUOTE_IT = "put the key in quotes, without a tag"
+_TEXT_ONLY = "a list or a mapping used as a key; a policy key must be text"
+
+
+@pytest.mark.parametrize(
+    ("key", "read_as"),
+    [
+        ("!!float 1.5", "float"),
+        ("!!int '1234'", "int"),  # 따옴표로 써도 태그가 이긴다
+        ("!!bool 'yes'", "bool"),
+        ("!!null ''", "null"),
+        ("!!timestamp 2026-12-26", "timestamp"),
+        ("1", "int"),
+        ("yes", "bool"),
+        ("~", "null"),
+        ("", "null"),
+        ("2026-12-26", "timestamp"),
+        ("=", "value"),
+        # 받는 태그를 정해 둔 것이라, 이름을 모르는 태그도 거부한다.
+        ("!x L-CM-02", "!x"),
+        ("!x 'L-CM-02'", "!x"),
+        ("!!python/str L-CM-02", "python/str"),
+        ("!!seq L-CM-02", "seq"),
+        ("!!made-up L-CM-02", "made-up"),
+        ("!<tag:example.test,2026:x> L-CM-02", "tag:example.test,2026:x"),
+        ("[L-CM-02]", None),
+        ("{L-CM-02: x}", None),
+        ("!!str [L-CM-02]", None),
+        ("!x {L-CM-02: x}", None),
+    ],
+)
+def test_every_key_that_is_not_plain_text_says_how_to_write_it(
+    tmp_path: Path, key: str, read_as: str | None
+) -> None:
+    """★ 0.3.0 검토 — 나쁜 태그를 하나씩 적어 막는 것으로 바꿔도 테스트가 통과했다. 그러면 목록에
+    없는 태그는 PyYAML 의 다음 단계가 거부해, 고칠 방법을 말해 주지 않는다(`unhashable key`)."""
+    path = tmp_path / "policy.yaml"
+    path.write_text(f"codes:\n  L-CM-02: block\n  ? {key}\n  : allow\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="cannot load policy") as caught:
+        load_policy(path)
+    message = str(caught.value)
+    assert (_TEXT_ONLY if read_as is None else f"read as {read_as}, not as text") in message
+    assert (_QUOTE_IT in message) == (read_as is not None)
+    assert "line 3," in message
+
+
+def test_every_shipped_policy_and_complete_example_loads(tmp_path: Path) -> None:
+    """키 규칙이 좁아져도 함께 내는 정책과 문서의 예시는 그대로 실린다."""
+    shipped = [Path("config/policy.yaml"), *sorted(Path("garim/policy/profiles").glob("*.yaml"))]
+    assert {path.stem for path in shipped} == {"policy", *schema.BUILTIN_PROFILES}
+    for path in shipped:
+        load_policy(path)
+    shown = []
+    for page in [Path("README.md"), *sorted(Path("docs").rglob("*.md"))]:
+        for block in re.findall(r"```ya?ml\n(.*?)```", page.read_text(encoding="utf-8"), re.S):
+            if not re.search(r"^version:", block, re.M):
+                continue  # 정책의 한 토막이거나 다른 도구의 설정이다
+            path = tmp_path / f"{page.stem}-{len(shown)}.yaml"
+            path.write_text(block, encoding="utf-8")
+            load_policy(path)
+            shown.append(page.name)
+    assert {"DESIGN.md", "OPERATIONS.md"} <= set(shown)  # 찾는 법이 낡으면 조용히 비지 않는다
+
+
+def test_quoted_keys_and_a_single_tagged_merge_still_load(tmp_path: Path) -> None:
+    text = (
+        "custom_patterns:\n- {name: a, regex: X1, code: '1234'}\ncodes: {'1234': block}\n"
+        + _TWO_ANCHORS
+        + "    !!merge x: *a\n"
+    )
+    path = tmp_path / "policy.yaml"
+    path.write_text(text, encoding="utf-8")
+    config = load_policy(path)
+    assert config.codes == {"1234": "block"}
+    assert config.content_type_policy["prose"].key_exclude
 
 
 def test_merge_keys_still_override_in_a_policy(tmp_path: Path) -> None:
@@ -292,6 +409,65 @@ def test_a_threshold_that_switches_codes_off_warns_once(
         for _ in range(3):
             request = {"messages": [{"role": "user", "content": "담당 홍길동 님"}]}
             assert guard.check_request(request).verdict == "mask"
+
+
+def _engine_builders(policy: PolicyConfig) -> list[Callable[[], object]]:
+    """정책 객체를 받아 엔진을 만드는 길 — 가드레일 서버도 `InspectionService` 를 쓴다."""
+    return [
+        lambda: PolicyEngine(policy),
+        lambda: Inspector(policy, l1_backend=_Names()),
+        lambda: InspectionService(policy=policy, l1_backend=_Names()),
+    ]
+
+
+def test_a_threshold_changed_after_the_policy_was_built_is_checked_again(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """★ 0.3.0 은 `Guard` 만 다시 검증해서, 만든 뒤에 `l1_pii` 를 0.95 로 고친 정책을 `Inspector` 나
+    프록시에 주면 이름 · 주소 탐지가 아무 말 없이 모두 꺼졌다."""
+    monkeypatch.setattr(schema, "_WARNED", set())
+    unreachable = PolicyConfig()
+    unreachable.thresholds.l1_pii = 0.95
+    with pytest.raises(ValidationError) as loaded:
+        PolicyConfig.model_validate({"thresholds": {"l1_pii": 0.95}})
+    for build in _engine_builders(unreachable):
+        with pytest.raises(ValueError, match="l1_pii 0.95 would switch off every") as caught:
+            build()
+        assert str(caught.value) in str(loaded.value)  # 읽을 때와 같은 말로 거부한다
+    lowered = PolicyConfig()
+    lowered.thresholds.l0 = 0.82
+    with pytest.warns(RuntimeWarning, match="L-CM-02") as warned:
+        for build in _engine_builders(lowered) * 2:
+            build()
+    assert len(warned) == 1
+    lowered.thresholds.l0 = 0.83
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        for build in _engine_builders(lowered):  # 경고를 오류로 올리면 한 번만이 아니라 늘 멈춘다
+            with pytest.raises(RuntimeWarning, match="L-CM-02"):
+                build()
+
+
+# ★ 0.3.0 이 문서에 적은 한계다(README 의 `thresholds` · CHANGELOG) — 회귀가 아니다.
+#   2026-12-26 에 정확한 주소를 사용자 패턴으로 올리는 규칙 다섯을 써 보고 모두 뺐다. 저마다 옆
+#   주소를 가리거나 겨눈 주소를 놓쳤고, 마지막 것은 함수를 제곱으로 느리게 하고 줄바꿈으로 끊긴
+#   꼴에서 엉뚱한 주소를 가렸다. 스크립트는 세션 스크래치패드의 `next/f4/` · `next/review/c/`,
+#   요약은 TODO.md.
+def test_known_limitation_an_email_coded_pattern_seen_without_spaces_is_off_above_0_8() -> None:
+    """공백을 지워야 맞는 `L-CM-03` 사용자 패턴은 `l0` 가 0.8 을 넘으면 꺼진다. 이메일 중복 정리가
+    그 탐지를 버리고 남긴 내장 탐지(0.8)가 임계에 걸린다. 자기 코드를 주면 늘 잡힌다."""
+    text = "write VIP lee@corp.test now"
+    vip = {"name": "vip", "regex": r"VIPlee@corp\.test", "mode": "block"}
+
+    def verdict(code: str, **fields: Any) -> str:
+        config = _policy(custom_patterns=[{**vip, "code": code}], **fields)
+        return Inspector(config).check(text).verdict
+
+    assert verdict("L-CM-03") == "block"  # 기본 임계
+    for l0, email_coded in ((0.8, "block"), (0.81, "allow"), (0.91, "allow"), (1.0, "allow")):
+        assert verdict("L-CM-03", thresholds={"l0": l0}) == email_coded, l0
+        assert verdict("L-CT-03", thresholds={"l0": l0}) == "block", l0
+    assert verdict("L-CT-03") == "block"
 
 
 def test_a_warned_threshold_really_switches_the_code_off() -> None:

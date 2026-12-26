@@ -1039,6 +1039,7 @@ garim/training/
 | L1 모델 로드 실패 | L0 결과만으로 판정 | 그대로 + `degraded` |
 | L1 ONNX 추론 예외 | 해당 세그먼트 L1 생략 | 그대로 + `degraded` |
 | L1 지연 예산 초과 | ORT 취소 요청 후 L0 결과 채택. 이전 워커가 끝날 때까지 새 L1을 시작하지 않음 | 그대로 + `degraded` (`l1_timeout`/`l1_busy`) |
+| L1 동시 추론 상한(백엔드마다 8개) | 새 추론을 시작하지 않고 L0 결과 채택. `limits.l1_wait_ms` 를 주면 그 시간까지 빈 자리를 기다린다(기본 0) | 그대로 + `degraded` (`l1_busy`) |
 | L2 출력 파싱 실패 | L1 결과 유지 | 최소 `warn` + `degraded` |
 | 입력 인코딩 오류 (서로게이트 등) | 짝 없는 surrogate 를 U+FFFD 로 바꿔 **검사한다** — ★ 초판의 "세그먼트 제외" 는 그 세그먼트를 검사 없이 상류로 보냈다(2026-10-28) | 최소 `warn` + `degraded` |
 | **`max_input_chars` 초과** | 검사되지 않은 꼬리를 외부로 보낼 수 없으므로 | `block` + `degraded` |
@@ -1097,6 +1098,7 @@ limits:
   chunk_overlap: 64
   max_l1_chunks: 128              # 요청 전체 상한, slice별 균등 커버리지
   l1_timeout_ms: 1000             # W1 실측 전 보수 기본값
+  l1_wait_ms: 0                   # 동시 추론 상한에서 빈 자리를 기다리는 시간 — 0 은 기다리지 않음
 
 custom_patterns:                  # L-CT-03 사용자 정의
   - code: L-CT-03

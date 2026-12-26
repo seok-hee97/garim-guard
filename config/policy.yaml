@@ -51,6 +51,7 @@ limits:
   max_l1_chunks: 128
   max_l2_chunks: 32
   l1_timeout_ms: 1000
+  l1_wait_ms: 0   # 동시 추론 상한(8개)에서 빈 자리를 기다리는 시간. 0 은 기다리지 않는다
 
 custom_patterns:
   - code: L-CT-03

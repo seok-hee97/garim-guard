@@ -18,6 +18,7 @@ from garim.detect.pipeline import (
     PipelineResult,
     _evasion_codes,
     attack_code_for,
+    l1_wait_seconds,
 )
 from garim.mask.vault import Vault, masked_layout, source_span
 from garim.models import CheckResult, ContentType, Finding, Held, Origin, Segment
@@ -260,7 +261,7 @@ class Inspector:
             degraded = True
             forced_warn = True
             degraded_reasons.append("l1_chunk_cap")
-        l1_budget = L1Budget(l1_chunk_cap)
+        l1_budget = L1Budget(l1_chunk_cap, l1_wait_seconds(self.policy.config.limits))
         for job in selected_jobs:
             try:
                 accumulate(

@@ -137,15 +137,20 @@ class Thresholds(BaseModel):
                     f"not counted here; write {name} at or below {max(highest.values())}"
                 )
             if missed and (name, value) not in _WARNED:
-                source = "built-in rules" if name == "l0" else "L1 model"
-                warnings.warn(
-                    f"garim policy: thresholds.{name} {value} is above the highest confidence the "
-                    f"{source} can give these codes, so it no longer reports them unless a "
-                    f"threshold delta lowers it: {', '.join(missed)}",
-                    RuntimeWarning,
-                    stacklevel=2,
-                )
+                # 알리기 전에 적는다 — 엔진도 이 검사를 부르므로 여러 스레드가 함께 들어온다.
                 _WARNED.add((name, value))
+                source = "built-in rules" if name == "l0" else "L1 model"
+                try:
+                    warnings.warn(
+                        f"garim policy: thresholds.{name} {value} is above the highest confidence "
+                        f"the {source} can give these codes, so it no longer reports them unless a "
+                        f"threshold delta lowers it: {', '.join(missed)}",
+                        RuntimeWarning,
+                        stacklevel=2,
+                    )
+                except Exception:  # 경고를 오류로 올린 앱에서는 다음에도 멈춘다
+                    _WARNED.discard((name, value))
+                    raise
         return self
 
 
@@ -176,6 +181,22 @@ class Limits(BaseModel):
     #   초판은 동기 호출 + except 뿐이라 1.5초 걸리는 백엔드에 1.51초 블로킹하고
     #   degraded=False 를 냈다. §7.1.3 의 세그먼트당 L1 예산이 160ms 다.
     l1_timeout_ms: int = Field(1_000, ge=1)
+    # 백엔드 하나에서 추론이 상한(8개)까지 돌고 있을 때, 검사 하나가 빈 자리를 기다리는 시간의 합.
+    # 기본값 0 은 기다리지 않는다 — 0.3.0 과 똑같이 그 조각은 바로 L1 없이 판정한다(`l1_busy`).
+    # 적으면 온 차례대로 기다리고, 기다린 시간은 `l1_timeout_ms` 에서 빠지지 않는다.
+    #
+    #   켤 만한 곳 — 여덟이 함께 돌아도 하나하나가 `l1_timeout_ms` 안에 끝나는 곳(짧은 글, 코어가
+    #   많은 기계, 추론을 정말 나란히 돌리는 백엔드). 몰린 요청이 L1 을 건너뛰지 않는다.
+    #
+    #   ⚠️ 잠깐 몰릴 때는 돕고, 계속 넘칠 때는 해친다. 켜면 0.3.0 보다 덜 가리는 곳이 둘 있다.
+    #   - 여덟이 함께 돌면 예산을 넘기는 곳. 기다리면 늘 여덟이 돌아 거의 다 시간 초과가 된다. 실제
+    #     INT8 모델은 M1 에서 혼자 → 여덟이 함께일 때 중앙값이 128토큰 0.09 → 0.38초, 256토큰
+    #     0.15 → 0.92초(최대 1.27초), 500토큰 0.50 → 2.16초다(2026-12-26).
+    #   - 조각이 여럿인 글이 처리할 수 있는 것보다 빨리 계속 오는 곳. 검사마다 앞 조각에서 기다릴
+    #     시간을 다 쓰고 뒤 조각을 놓친다 — 서로 느려지지 않는 백엔드에서도 그렇다(초당 10건을
+    #     처리하는 곳에 15건: 다 가린 글이 98건 가운데 49 → 22건). 한 조각짜리 요청이 섞이면
+    #     그쪽은 다 가리는 대신(418건 가운데 199 → 418건) 긴 글을 더 놓친다(59건에 23 → 8건).
+    l1_wait_ms: int = Field(0, ge=0)
 
     @model_validator(mode="after")
     def validate_chunk_window(self) -> Limits:
@@ -364,8 +385,13 @@ class PolicyConfig(BaseModel):
 BUILTIN_PROFILES = frozenset({"strict"})
 
 
+_YAML_TAG = "tag:yaml.org,2002:"
+_TEXT_KEY = f"{_YAML_TAG}str"
+_MERGE_KEY = f"{_YAML_TAG}merge"
+
+
 class _PolicyLoader(yaml.SafeLoader):
-    """매핑 하나에 같은 키를 두 번 적은 YAML 을 거부한다.
+    """매핑 하나에 같은 키를 두 번 적은 YAML 과, 글자가 아닌 키를 거부한다.
 
     ★ `yaml.safe_load` 는 마지막 것만 남긴다. `codes:` 를 두 번 적은 정책이 오류 없이 실려, 앞에
       적은 `L-CM-02: block` 이 사라지고 전화번호가 막히지 않았다.
@@ -373,21 +399,31 @@ class _PolicyLoader(yaml.SafeLoader):
     파일에 적힌 키만 본다 — `<<` 로 가져온 값을 다시 적는 것은 덮어쓰기다. PyYAML 은 `<<` 를 펼치며
     노드를 고치므로 펼치기 전(compose)에 본다. `<<` 자체를 두 번 적은 것은 거부한다 — 뒤엣것이
     이겨서 목록(`<<: [*a, *b]`, 앞이 이긴다)과 반대다.
+
+    ★ 0.3.0 검토 — 적힌 글자와 태그로 견주어서, 읽고 나면 같은 키가 되는 표기가 빠져나갔다.
+      `L-CM-02: block` 뒤의 `!!binary TC1DTS0wMg==: allow` 와 `? !!str {=: L-CM-02}` 는 같은
+      코드가 되어 뒤엣것이 이겼고, `!!merge x` 는 글자가 달라도 `<<` 와 같이 합쳐진다. 이제 키는
+      글자(`str`) 스칼라나 합치기 키만 받고, 합치기 태그가 붙은 키는 모두 같은 키로 본다.
     """
 
     def compose_mapping_node(self, anchor: str | None) -> yaml.MappingNode:
         node = super().compose_mapping_node(anchor)
         seen: dict[tuple[str, str], int] = {}
         for key, _ in node.value:
+            problem = None
+            name = (key.tag, "<<" if key.tag == _MERGE_KEY else key.value)
             if not isinstance(key, yaml.ScalarNode):
-                continue  # 목록 · 매핑인 키는 정책에 없다 — 읽는 단계나 스키마가 거부한다
-            name = (key.tag, key.value)
-            if name in seen:
+                problem = "found a list or a mapping used as a key; a policy key must be text"
+            elif key.tag not in (_TEXT_KEY, _MERGE_KEY):
+                problem = (
+                    f"found key {key.value!r} read as {key.tag.removeprefix(_YAML_TAG)}, not as "
+                    "text; put the key in quotes, without a tag"
+                )
+            elif name in seen:
+                problem = f"found duplicate key {name[1]!r} (first written on line {seen[name]})"
+            if problem is not None:
                 raise ComposerError(
-                    "while reading a policy mapping",
-                    node.start_mark,
-                    f"found duplicate key {key.value!r} (first written on line {seen[name]})",
-                    key.start_mark,
+                    "while reading a policy mapping", node.start_mark, problem, key.start_mark
                 )
             seen[name] = key.start_mark.line + 1
         return node
